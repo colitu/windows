@@ -729,6 +729,7 @@ public partial class ColituMainWindow
             SettingsDns.IsChecked = preferences.DnsLeakProtectionEnabled;
             SettingsAdBlock.IsChecked = preferences.AdBlockEnabled;
             SettingsAdBlockRow.Visibility = ColituVpnService.AdBlockAvailable ? Visibility.Visible : Visibility.Collapsed;
+            SettingsAdBlockPaused.Visibility = ColituVpnService.AdBlockPaused(preferences) ? Visibility.Visible : Visibility.Collapsed;
             SettingsPrivacy.IsChecked = preferences.PrivacyModeEnabled;
             SettingsWarmSpare.IsChecked = preferences.WarmSpareEnabled;
             SettingsCsl.IsChecked = preferences.CslAlphaEnabled;

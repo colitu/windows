@@ -1563,6 +1563,7 @@
                                             <StackPanel Margin="0,0,16,0">
                                                 <TextBlock FontSize="14.5" FontWeight="Medium" Text="{s:T settings.adBlock}" />
                                                 <TextBlock Margin="0,3,0,0" Style="{StaticResource Small}" Text="{s:T settings.adBlockHint}" />
+                                                <TextBlock x:Name="SettingsAdBlockPaused" Margin="0,4,0,0" Style="{StaticResource Small}" Foreground="{StaticResource WarningBrush}" TextWrapping="Wrap" Text="{s:T settings.adBlockPaused}" Visibility="Collapsed" />
                                             </StackPanel>
                                             <CheckBox x:Name="SettingsAdBlock" Grid.Column="1" AutomationProperties.Name="{s:T settings.adBlock}" AutomationProperties.HelpText="{s:T settings.adBlockHint}" Checked="Preference_Click" Style="{StaticResource Switch}" Unchecked="Preference_Click" />
                                         </Grid>

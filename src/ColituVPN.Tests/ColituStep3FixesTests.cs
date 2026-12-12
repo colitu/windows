@@ -11,6 +11,7 @@ namespace v2rayN.Tests;
 /// 2026-10-12 update: ad-blocking resolvers from the panel's bootstrap, the TUN ping targets kept
 /// for the first automatic connect, and stale update packages removed.
 /// </summary>
+[Collection("ColituAdBlock")]
 public class ColituStep3FixesTests : IDisposable
 {
     private readonly string _folder = Directory.CreateTempSubdirectory("colitu-test-").FullName;
@@ -34,7 +35,7 @@ public class ColituStep3FixesTests : IDisposable
     }
 
     [Fact]
-    public void AdBlock_Remember_KeepsThePanelList_FieldMissingKeepsIt()
+    public void AdBlock_Remember_KeepsThePanelList_FieldMissingKeepsIt_EmptyListTurnsItOff()
     {
         var path = Path.Combine(_folder, "adblock.json");
         ColituAdBlock.ResetForTest(null);
@@ -49,10 +50,17 @@ public class ColituStep3FixesTests : IDisposable
 
         ColituAdBlock.Remember(Json("""{"ad_block":{"doh":["https://dns-a.example.test/dns-query"]}}"""), path).Should().BeFalse("unchanged");
 
-        // The panel has no list configured yet: ad blocking keeps working with the kept list.
-        ColituAdBlock.Remember(Json("""{"ad_block":{"doh":[]}}"""), path).Should().BeFalse();
-        ColituAdBlock.Servers.Should().Equal("https://dns-a.example.test/dns-query");
-        File.ReadAllText(path).Should().Contain("dns-a.example.test");
+        // An empty list from the panel turns ad blocking off (ticket f342d3d8), and it is kept.
+        ColituAdBlock.Remember(Json("""{"ad_block":{"doh":[]}}"""), path).Should().BeTrue();
+        ColituAdBlock.Servers.Should().BeEmpty();
+        ColituAdBlock.Available.Should().BeFalse("the switch is hidden");
+        File.ReadAllText(path).Trim().Should().Be("[]");
+        ColituAdBlock.ResetForTest(null);
+        ColituAdBlock.Servers.Should().Equal(ColituAdBlock.Embedded);
+
+        // Names again: back on.
+        ColituAdBlock.Remember(Json("""{"ad_block":{"doh":["https://dns-b.example.test/dns-query"]}}"""), path).Should().BeTrue();
+        ColituAdBlock.Servers.Should().Equal("https://dns-b.example.test/dns-query");
     }
 
     [Fact]

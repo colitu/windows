@@ -3426,6 +3426,11 @@ public sealed class ColituVpnService : IColituKillSwitchControl
 
     public async Task UpdatePreferencesAsync(ColituVpnPreferences preferences)
     {
+        if (preferences.AdBlockEnabled != _session.Preferences.AdBlockEnabled)
+        {
+            // The user's switch: a pause from dead servers starts over.
+            ColituAdBlock.Health.Reset();
+        }
         _session = _session with { Preferences = preferences.Normalize() };
         SaveState();
 
@@ -3674,12 +3679,55 @@ public sealed class ColituVpnService : IColituKillSwitchControl
         _offlineVerdicts = 0;
         _offlineNoticeShown = false;
         _waitingForNetwork = false;
+        if (await CheckAdBlockDnsAsync(now))
+        {
+            return;
+        }
         // Every 30 s, and on every check while the resolver is silent.
         if (_failedDnsChecks > 0 || now - _lastDnsCheckAt >= 30_000)
         {
             _lastDnsCheckAt = now;
             await CheckTunnelDnsAsync();
         }
+    }
+
+    /// <summary>
+    /// Ad blocking on: are its DoH servers still answering through the tunnel? Three silent checks
+    /// pause it and the core is rebuilt with normal DNS, so a dead resolver no longer takes every name
+    /// lookup (and so the whole internet) down; a recheck every 10 minutes brings it back. True when
+    /// the core was rebuilt (the tick ends there).
+    /// </summary>
+    private async Task<bool> CheckAdBlockDnsAsync(long now)
+    {
+        var preferences = Preferences;
+        var health = ColituAdBlock.Health;
+        if (!preferences.AdBlockEnabled || !AdBlockAvailable || !health.Due(now))
+        {
+            return false;
+        }
+        var (port, credentials) = TunnelCheckTarget();
+        var answered = await ColituAdBlock.AnyServerAnswersAsync(ColituAdBlockDohServers, port, credentials, TimeSpan.FromSeconds(6));
+        if (!CanHeal())
+        {
+            return false;
+        }
+        var change = health.Record(answered, Environment.TickCount64);
+        if (change == ColituAdBlockChange.None)
+        {
+            if (!answered && !health.Paused)
+            {
+                LogConnection($"Ad-blocking DNS did not answer ({health.Misses}/{ColituAdBlockHealth.MissesToPause})");
+            }
+            return false;
+        }
+        var paused = change == ColituAdBlockChange.Paused;
+        LogConnection(paused
+            ? "Ad-blocking DNS servers do not answer; ad blocking paused, normal DNS until they are back"
+            : "Ad-blocking DNS servers answer again; ad blocking back on");
+        await ApplyRuntimePreferencesAsync(preferences);
+        await TryRestartCoreAsync(paused ? "ad-blocking DNS paused" : "ad-blocking DNS back");
+        Notice?.Invoke(paused ? "warn.adBlockPaused" : "info.adBlockBack");
+        return true;
     }
 
     private Task OnWatchOfflineAsync()
@@ -6419,7 +6467,7 @@ public sealed class ColituVpnService : IColituKillSwitchControl
         // IPIfNonMatch is also what sends a domain the Russian rules do not name out directly
         // when its address is in Russia (as on iOS and Android).
         _config.SimpleDNSItem ??= new SimpleDNSItem();
-        _config.SimpleDNSItem.RemoteDNS = (preferences.AdBlockEnabled && AdBlockAvailable)
+        _config.SimpleDNSItem.RemoteDNS = AdBlockActive(preferences)
             ? string.Join(",", ColituAdBlockDohServers)
             : Global.DomainRemoteDNSAddress.First();
         // A lookup that times out answers from the expired cache instead of failing the page.
@@ -6465,6 +6513,14 @@ public sealed class ColituVpnService : IColituKillSwitchControl
     internal static string[] ColituAdBlockDohServers => ColituAdBlock.Servers;
 
     internal static bool AdBlockAvailable => ColituAdBlock.Available;
+
+    /// <summary>The core resolves through the ad-blocking servers: switched on, a list, and not paused because they stopped answering.</summary>
+    internal static bool AdBlockActive(ColituVpnPreferences preferences) =>
+        preferences.AdBlockEnabled && AdBlockAvailable && !ColituAdBlock.Health.Paused;
+
+    /// <summary>Ad blocking is on but paused: its servers stopped answering and normal DNS is in use.</summary>
+    public static bool AdBlockPaused(ColituVpnPreferences preferences) =>
+        preferences.AdBlockEnabled && AdBlockAvailable && ColituAdBlock.Health.Paused;
 
     internal static string[] ParseAdBlockDohServers(string? value) => ColituAdBlock.Parse(value);
 
@@ -6556,7 +6612,7 @@ public sealed class ColituVpnService : IColituKillSwitchControl
             Remarks = "Ad blocking: domains Colitu DNS answers with 0.0.0.0",
             OutboundTag = Global.BlockTag,
             Ip = ["0.0.0.0/32", "::/128"],
-            Enabled = (preferences.AdBlockEnabled && AdBlockAvailable)
+            Enabled = AdBlockActive(preferences)
         });
 
         // The local network (printers, NAS, another PC, the router page) never goes to the server,
@@ -6833,10 +6889,11 @@ public sealed class ColituVpnService : IColituKillSwitchControl
         // The probe goes through the local SOCKS port, not the adapter, so both run at once.
         var tunWatch = Stopwatch.StartNew();
         var tunReady = Task.FromResult(true);
+        using var tunWaitStop = CancellationTokenSource.CreateLinkedTokenSource(token);
         if (_config.TunModeItem.EnableTun)
         {
             LogConnection($"TUN mode enabled. autoRoute={_config.TunModeItem.AutoRoute}, strictRoute={_config.TunModeItem.StrictRoute}, stack={_config.TunModeItem.Stack}");
-            tunReady = WaitForTunInterfaceAsync();
+            tunReady = WaitForTunInterfaceAsync(TunWaitLimit(proxyVerified: true), tunWaitStop.Token);
         }
 
         var verify = primaryOnly ? _verifyInbound : null;
@@ -6848,8 +6905,15 @@ public sealed class ColituVpnService : IColituKillSwitchControl
         // The server refusing our credentials will not change in a second round.
         var probe = await ProbeThroughLocalProxyAsync(port, rounds, token,
             () => _lastCoreMessage?.Contains("authentication failed", StringComparison.OrdinalIgnoreCase) == true, roundTimeout, credentials);
-        if (!await tunReady)
+        // A core that carried the check through its SOCKS port works: on a slow PC (2-core
+        // Pentium, 2026-12-11 ticket 7824351c) the adapter needed up to 8 s and the protocol was
+        // dropped for it. Then the adapter gets longer; after a failed check the old limit stands.
+        var tunLimit = TunWaitLimit(probe.Success);
+        var tunUp = await WithinAsync(tunReady, tunLimit - tunWatch.Elapsed);
+        tunWaitStop.Cancel();
+        if (!tunUp)
         {
+            LogConnection($"TUN adapter not up within {tunLimit.TotalSeconds:0} s (check through the core: {probe.Success})");
             throw new InvalidOperationException("VPN tunnel adapter or route was not activated.");
         }
         if (_config.TunModeItem.EnableTun)
@@ -7009,15 +7073,49 @@ public sealed class ColituVpnService : IColituKillSwitchControl
         }
     }
 
-    private static async Task<bool> WaitForTunInterfaceAsync()
+    /// <summary>
+    /// How long the TUN adapter may take to come up: 8 s as before, 20 s when the core already
+    /// carried the traffic check through its local SOCKS port (only the adapter is slow then).
+    /// </summary>
+    internal static TimeSpan TunWaitLimit(bool proxyVerified) =>
+        TimeSpan.FromSeconds(proxyVerified ? 20 : 8);
+
+    /// <summary>The result of <paramref name="task"/> if it ends within <paramref name="left"/>, else false.</summary>
+    internal static async Task<bool> WithinAsync(Task<bool> task, TimeSpan left)
     {
-        for (var i = 0; i < 40; i++)
+        if (task.IsCompleted) return await task;
+        if (left <= TimeSpan.Zero) return false;
+        try
+        {
+            return await task.WaitAsync(left);
+        }
+        catch (TimeoutException)
+        {
+            return false;
+        }
+        catch (OperationCanceledException)
+        {
+            return false;
+        }
+    }
+
+    private static async Task<bool> WaitForTunInterfaceAsync(TimeSpan limit, CancellationToken token)
+    {
+        var watch = Stopwatch.StartNew();
+        while (watch.Elapsed < limit)
         {
             if (HasActiveTunInterface()) return true;
-            await Task.Delay(200);
+            try
+            {
+                await Task.Delay(200, token);
+            }
+            catch (OperationCanceledException)
+            {
+                return false;
+            }
         }
 
-        return false;
+        return HasActiveTunInterface();
     }
 
     /// <summary>

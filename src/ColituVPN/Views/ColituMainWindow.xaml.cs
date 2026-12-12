@@ -44,6 +44,10 @@ public partial class ColituMainWindow
         _vpn.Notice += key => Dispatcher.BeginInvoke(() =>
         {
             ShowToast(Loc.I[key], key.StartsWith("err", StringComparison.Ordinal));
+            if (key is "warn.adBlockPaused" or "info.adBlockBack")
+            {
+                ApplyPreferencesToUi();
+            }
             ApplyStatus();
         });
         _auth.SessionExpired += _ => Dispatcher.BeginInvoke(async () =>
