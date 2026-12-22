@@ -12,7 +12,7 @@ using ServiceLib.Helper;
 
 namespace v2rayN.Services;
 
-public sealed partial class ColituVpnService
+public partial class ColituVpnService
 {
     /// <summary>
     /// TUN mode, either chosen or forced because the system proxy can't reach the user's apps
@@ -69,7 +69,7 @@ public sealed partial class ColituVpnService
     internal static List<string> LocalNetworkRouteExclusions() =>
         [.. ColituKillSwitch.LocalNetworks.Select(net => $"{net.Address}/{net.Prefix}")];
 
-    private async Task ApplyRuntimePreferencesAsync(ColituVpnPreferences preferences)
+    private protected virtual async Task ApplyRuntimePreferencesAsync(ColituVpnPreferences preferences)
     {
         preferences = preferences.Normalize();
         var tun = preferences.IsTunMode || ProxyModeUnusable();
@@ -198,7 +198,10 @@ public sealed partial class ColituVpnService
             && activeRouting.Id != routing.Id
             && _session.Preferences.PreviousRoutingId.IsNullOrEmpty())
         {
-            _session = _session with { Preferences = _session.Preferences with { PreviousRoutingId = activeRouting.Id } };
+            lock (_sessionGate)
+            {
+                _session = _session with { Preferences = _session.Preferences with { PreviousRoutingId = activeRouting.Id } };
+            }
             SaveState();
         }
 

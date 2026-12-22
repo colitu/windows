@@ -49,6 +49,10 @@ public class ColituBrowserSignInTests
             .Should().Be("https://app.colitu.com/api/v1/web/auth/google/start?next=" + next);
         ColituBrowserSignIn.StartUrl("telegram", Challenge, redirect, "state_1234567890ab")
             .Should().Be("https://app.colitu.com/login?next=" + next);
+        ColituBrowserSignIn.StartUrl("google", Challenge, redirect, "state_1234567890ab", invite: "ABC234XY")
+            .Should().Be("https://app.colitu.com/api/v1/web/auth/google/start?next=" + next + "&invite=ABC234XY");
+        ColituBrowserSignIn.StartUrl("telegram", Challenge, redirect, "state_1234567890ab", invite: "ABC234XY")
+            .Should().Be("https://app.colitu.com/login?next=" + next + "&invite=ABC234XY");
         ColituBrowserSignIn.StartUrl("other", Challenge, redirect, "x").Should().BeNull();
         ColituShell.IsSafeLink(ColituBrowserSignIn.StartUrl("google", Challenge, redirect, "s"), allowMail: false).Should().BeTrue();
     }

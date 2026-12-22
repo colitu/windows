@@ -12,7 +12,7 @@ using ServiceLib.Helper;
 
 namespace v2rayN.Services;
 
-public sealed partial class ColituVpnService
+public partial class ColituVpnService
 {
     // ── Cached connection settings (DPAPI protected: they carry credentials) ──
     private void SaveCachedConfig(string key, ColituVpnConfigResponse config)
@@ -127,7 +127,7 @@ public sealed partial class ColituVpnService
     /// </summary>
     public async Task EnterDevicePausedAsync()
     {
-        _userDisconnected = true;
+        WantNoTunnel();
         if (Status is ColituVpnStatus.Connected or ColituVpnStatus.Connecting or ColituVpnStatus.Reconnecting || KillSwitchEngaged)
         {
             await DisconnectAsync();

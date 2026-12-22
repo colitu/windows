@@ -433,7 +433,7 @@ public partial class ColituMainWindow
         SetBrowserSignInWaiting(true);
         try
         {
-            var result = await _auth.BrowserSignInAsync(provider, cts.Token);
+            var result = await _auth.BrowserSignInAsync(provider, cts.Token, _registerMode ? ColituReferral.NormalizeInvite(InviteBox.Text) : null);
             if (result.RequiresMfa)
             {
                 ShowMfa(result);

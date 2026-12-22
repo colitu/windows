@@ -12,9 +12,9 @@ using ServiceLib.Helper;
 
 namespace v2rayN.Services;
 
-public sealed partial class ColituVpnService : IColituKillSwitchControl
+public partial class ColituVpnService : IColituKillSwitchControl
 {
-    public static ColituVpnService Instance { get; } = new();
+    public static ColituVpnService Instance { get; } = new(live: true);
 
     private const string ColituSubId = "colitu-api";
     private const string ColituRoutingRemarks = "Colitu VPN Protection";
@@ -48,7 +48,11 @@ public sealed partial class ColituVpnService : IColituKillSwitchControl
     /// <summary>Status saved by the previous run, before this run overwrote the state file.</summary>
     private ColituVpnStatus _previousRunStatus;
     private readonly object _stateLock = new();
-    private bool _userDisconnected;
+    private volatile bool _userDisconnected;
+    /// <summary>Counts Disconnect: a connect asked for before one, and still waiting for its turn, is dropped.</summary>
+    private int _disconnects;
+    /// <summary>Every read-change-write of <see cref="_session"/>: the UI, the watchdog and gecko-client's output all change it.</summary>
+    private readonly object _sessionGate = new();
     /// <summary>Whether the core running now was built with sing-box strict route (TUN only).</summary>
     private bool _coreStrictRoute;
     /// <summary>A kill-switch-off release waits for a strict-route restart that could not run yet.</summary>
@@ -229,13 +233,21 @@ public sealed partial class ColituVpnService : IColituKillSwitchControl
     /// <summary>The transport the current tunnel runs on (hysteria2, vless-reality, …); for support diagnostics.</summary>
     public string? ConnectedProtocol => Status == ColituVpnStatus.Connected ? _activeTransport : null;
 
-    private ColituVpnService()
+    /// <summary>
+    /// <paramref name="live"/> false: the simulation tests' service, which has no timers and hears no real
+    /// process. What touches the computer or the network (<c>private protected virtual</c> members) is replaced there.
+    /// </summary>
+    private protected ColituVpnService(bool live)
     {
         _hold = new ColituKillSwitchHold(this);
         ColituInsights.Instance.Touch();
         // The API path order: RU relays earlier in Russia, the whitelist relay first in whitelist mode.
         ColituEndpointList.RouteContextProvider = () => new ColituRouteContext(_session.ClientCountry, _whitelistMode);
         LoadState();
+        if (!live)
+        {
+            return;
+        }
         // The warm spare goes into the generated core config before the core starts.
         CoreConfigHandler.ClientConfigPostProcessor = PostProcessConfig;
         DeleteLegacyConfigCache();
@@ -246,6 +258,7 @@ public sealed partial class ColituVpnService : IColituKillSwitchControl
         ColituGecko.Instance.Exited += OnGeckoExited;
         ColituGecko.Instance.NeedConfig += OnGeckoNeedConfig;
         ColituGecko.Instance.FloorChanged += OnGeckoFloorChanged;
+        ColituGeckoStore.Instance.AccountForgotten += OnGeckoAccountForgotten;
     }
 
     public event Action<ColituVpnStatus>? StatusChanged;
@@ -307,7 +320,10 @@ public sealed partial class ColituVpnService : IColituKillSwitchControl
         {
             return;
         }
-        _session = _session with { Preferences = _session.Preferences with { LocationSort = mode } };
+        lock (_sessionGate)
+        {
+            _session = _session with { Preferences = _session.Preferences with { LocationSort = mode } };
+        }
         SaveState();
     }
 
@@ -321,7 +337,10 @@ public sealed partial class ColituVpnService : IColituKillSwitchControl
     public bool ToggleFavoriteServer(string id)
     {
         var favorites = ColituServerPicks.ToggleFavorite(FavoriteServerIds, id, out var added);
-        _session = _session with { Preferences = _session.Preferences with { FavoriteServerIds = favorites } };
+        lock (_sessionGate)
+        {
+            _session = _session with { Preferences = _session.Preferences with { FavoriteServerIds = favorites } };
+        }
         SaveState();
         return added;
     }
@@ -334,7 +353,10 @@ public sealed partial class ColituVpnService : IColituKillSwitchControl
         {
             return;
         }
-        _session = _session with { Preferences = _session.Preferences with { RecentServerIds = recent } };
+        lock (_sessionGate)
+        {
+            _session = _session with { Preferences = _session.Preferences with { RecentServerIds = recent } };
+        }
         SaveState();
     }
 
@@ -348,7 +370,10 @@ public sealed partial class ColituVpnService : IColituKillSwitchControl
         {
             return;
         }
-        _session = _session with { Preferences = _session.Preferences with { PreferredTransport = normalized } };
+        lock (_sessionGate)
+        {
+            _session = _session with { Preferences = _session.Preferences with { PreferredTransport = normalized } };
+        }
         SaveState();
         LogConnection($"Connection method picked by the user: {(normalized.Length == 0 ? "automatic" : normalized)}");
     }
@@ -360,7 +385,10 @@ public sealed partial class ColituVpnService : IColituKillSwitchControl
         {
             return;
         }
-        _session = _session with { Preferences = _session.Preferences with { InviteCardEligible = true } };
+        lock (_sessionGate)
+        {
+            _session = _session with { Preferences = _session.Preferences with { InviteCardEligible = true } };
+        }
         SaveState();
     }
 
@@ -371,17 +399,23 @@ public sealed partial class ColituVpnService : IColituKillSwitchControl
         {
             return;
         }
-        _session = _session with { Preferences = _session.Preferences with { PremiumSeenUntil = until } };
+        lock (_sessionGate)
+        {
+            _session = _session with { Preferences = _session.Preferences with { PremiumSeenUntil = until } };
+        }
         SaveState();
     }
 
     /// <summary>The user closed the home invite card: hide it for ColituReferral.CardDismissDays days.</summary>
     public void DismissInviteCard(DateTimeOffset at)
     {
-        _session = _session with
+        lock (_sessionGate)
         {
-            Preferences = _session.Preferences with { InviteCardDismissedAt = at.UtcDateTime.ToString("o", System.Globalization.CultureInfo.InvariantCulture) }
-        };
+            _session = _session with
+            {
+                Preferences = _session.Preferences with { InviteCardDismissedAt = at.UtcDateTime.ToString("o", System.Globalization.CultureInfo.InvariantCulture) }
+            };
+        }
         SaveState();
     }
 
@@ -392,7 +426,10 @@ public sealed partial class ColituVpnService : IColituKillSwitchControl
     /// </summary>
     public void SetAdvancedMode(bool advanced)
     {
-        _session = _session with { Preferences = _session.Preferences with { AdvancedMode = advanced } };
+        lock (_sessionGate)
+        {
+            _session = _session with { Preferences = _session.Preferences with { AdvancedMode = advanced } };
+        }
         SaveState();
         if (!advanced && SelectedServer is { IsMultihop: true })
         {
@@ -459,10 +496,14 @@ public sealed partial class ColituVpnService : IColituKillSwitchControl
     /// <summary>Connects to <paramref name="server"/>, or to the panel's recommended node when null.</summary>
     public async Task ConnectAsync(ColituVpnServer? server)
     {
+        var disconnects = Volatile.Read(ref _disconnects);
         await _connectionLock.WaitAsync();
         try
         {
-            _userDisconnected = false;
+            if (!TakeConnectTurn(disconnects))
+            {
+                return;
+            }
             var insightWatch = Stopwatch.StartNew();
             try
             {
@@ -498,6 +539,31 @@ public sealed partial class ColituVpnService : IColituKillSwitchControl
         {
             _connectionLock.Release();
         }
+    }
+
+    /// <summary>Under the connection lock: false when the user pressed Disconnect after asking for this connect.</summary>
+    private bool TakeConnectTurn(int disconnects)
+    {
+        if (disconnects == Volatile.Read(ref _disconnects))
+        {
+            _userDisconnected = false;
+            // Again after the flag: a Disconnect in between counted first and may have set it before.
+            if (disconnects == Volatile.Read(ref _disconnects))
+            {
+                return true;
+            }
+        }
+        _userDisconnected = true;
+        LogConnection("Connect dropped: the user disconnected while it waited");
+        return false;
+    }
+
+    /// <summary>The user (or Windows shutting down) wants no tunnel: ends a connect in progress and every retry.</summary>
+    private void WantNoTunnel()
+    {
+        Interlocked.Increment(ref _disconnects);
+        _userDisconnected = true;
+        _connectCts?.Cancel();
     }
 
     /// <summary>Resets the per-session health counters when a new tunnel comes up.</summary>
@@ -571,9 +637,8 @@ public sealed partial class ColituVpnService : IColituKillSwitchControl
 
     public async Task DisconnectAsync()
     {
-        _userDisconnected = true;
+        WantNoTunnel();
         ColituInsights.Instance.AbandonRecovery();
-        _connectCts?.Cancel();
         await _connectionLock.WaitAsync();
         try
         {
@@ -587,25 +652,37 @@ public sealed partial class ColituVpnService : IColituKillSwitchControl
 
     private async Task DisconnectCoreAsync()
     {
-        await EnsureCoreReadyAsync();
-        await StopCoreAsync();
-        var proxyResult = await SysProxyHandler.UpdateSysProxy(_config, true);
-        LogConnection($"Disconnect proxy restore result={proxyResult}");
-        await RestoreProxyPreferenceAsync();
-        await RestoreRoutingPreferenceAsync();
-        ConnectedAt = null;
-        ConnectedServer = null;
-        await ReleaseKillSwitchAsync("disconnected by the user");
-        SetStatus(ColituVpnStatus.Disconnected);
+        try
+        {
+            await EnsureCoreReadyAsync();
+            await StopCoreAsync();
+            var proxyResult = await SetSystemProxyAsync(true);
+            LogConnection($"Disconnect proxy restore result={proxyResult}");
+            await RestoreProxyPreferenceAsync();
+            await RestoreRoutingPreferenceAsync();
+        }
+        finally
+        {
+            // Whatever failed above: a disconnect never leaves the internet closed.
+            ConnectedAt = null;
+            ConnectedServer = null;
+            await ReleaseKillSwitchAsync("disconnected by the user");
+            SetStatus(ColituVpnStatus.Disconnected);
+        }
     }
 
     /// <summary>Moves an active connection to <paramref name="server"/> (null = best server).</summary>
     public async Task SwitchServerAsync(ColituVpnServer? server)
     {
+        var disconnects = Volatile.Read(ref _disconnects);
         _connectCts?.Cancel();
         await _connectionLock.WaitAsync();
         try
         {
+            if (!TakeConnectTurn(disconnects))
+            {
+                return;
+            }
             SetSelection(server);
             SetStatus(ColituVpnStatus.Reconnecting);
             await StopCoreAsync();
@@ -625,6 +702,11 @@ public sealed partial class ColituVpnService : IColituKillSwitchControl
         await _connectionLock.WaitAsync();
         try
         {
+            if (_userDisconnected)
+            {
+                LogConnection("Reconnect dropped: the user disconnected while it waited");
+                return;
+            }
             SetStatus(ColituVpnStatus.Reconnecting);
             await StopCoreAsync();
             await ConnectCoreAsync(IsAutoSelection ? null : SelectedServer ?? FindServer(_session.SelectedServerId), quick);
@@ -754,12 +836,15 @@ public sealed partial class ColituVpnService : IColituKillSwitchControl
     private void SetSelection(ColituVpnServer? server, bool? whitelist = null)
     {
         SelectedServer = server;
-        _session = _session with
+        lock (_sessionGate)
         {
-            SelectedServerId = server?.Id,
-            SelectedWhitelist = server != null && (whitelist ?? (_session.SelectedWhitelist && string.Equals(_session.SelectedServerId, server.Id, StringComparison.OrdinalIgnoreCase))),
-            SelectionMode = server == null ? ColituServerSelectionModes.Best : ColituServerSelectionModes.Manual
-        };
+            _session = _session with
+            {
+                SelectedServerId = server?.Id,
+                SelectedWhitelist = server != null && (whitelist ?? (_session.SelectedWhitelist && string.Equals(_session.SelectedServerId, server.Id, StringComparison.OrdinalIgnoreCase))),
+                SelectionMode = server == null ? ColituServerSelectionModes.Best : ColituServerSelectionModes.Manual
+            };
+        }
         SaveState();
     }
 
@@ -770,7 +855,16 @@ public sealed partial class ColituVpnService : IColituKillSwitchControl
             // The user's switch: a pause from dead servers starts over.
             ColituAdBlock.Health.Reset();
         }
-        _session = _session with { Preferences = preferences.Normalize() };
+        lock (_sessionGate)
+        {
+            // gecko-client raises these while the settings screen holds its copy: never lowered by it.
+            var current = _session.Preferences;
+            var floor = ColituGeckoRules.MergeFloor(new ColituGeckoFloor(current.GeckoMinIssued, current.GeckoSkinRevs), preferences.GeckoMinIssued, preferences.GeckoSkinRevs);
+            _session = _session with
+            {
+                Preferences = (preferences with { GeckoMinIssued = floor.MinIssued, GeckoSkinRevs = floor.SkinFloor?.ToDictionary(r => r.Key, r => r.Value) }).Normalize()
+            };
+        }
         SaveState();
 
         if (!_session.Preferences.KillSwitchEnabled)
@@ -836,7 +930,7 @@ public sealed partial class ColituVpnService : IColituKillSwitchControl
 
             LogConnection($"Recovering after unclean exit (saved status={_previousRunStatus}, proxy={_config.SystemProxyItem.SysProxyType})");
             KillOrphanCoreProcesses();
-            await SysProxyHandler.UpdateSysProxy(_config, true);
+            await SetSystemProxyAsync(true);
             if (_config.SystemProxyItem.SysProxyType == ESysProxyType.ForcedChange)
             {
                 _config.SystemProxyItem.SysProxyType = ESysProxyType.ForcedClear;
@@ -865,13 +959,12 @@ public sealed partial class ColituVpnService : IColituKillSwitchControl
             // reconnecting (proxy, TUN) while Windows is shutting down.
             // The watchdog keeps running: shutdown can still be cancelled (an app refusing to
             // close), and the next connection must be watched again. It ignores a stopped tunnel.
-            _userDisconnected = true;
-            _connectCts?.Cancel();
+            WantNoTunnel();
             SetStatus(ColituVpnStatus.Disconnected);
             Task.Run(async () =>
             {
                 await StopCoreAsync();
-                await SysProxyHandler.UpdateSysProxy(_config, true);
+                await SetSystemProxyAsync(true);
                 await RestoreProxyPreferenceAsync();
                 // Windows is shutting down on purpose: not a crash, so the next boot starts open.
                 await ReleaseKillSwitchAsync("Windows session ending");
@@ -905,7 +998,10 @@ public sealed partial class ColituVpnService : IColituKillSwitchControl
         {
             // Best effort.
         }
-        _session = _session with { RecoveryAttemptAt = null, RecoveryAttemptUser = null, AdaptiveConnect3Remote = null, MeasureTargets = null, MeasureRuns = null };
+        lock (_sessionGate)
+        {
+            _session = _session with { RecoveryAttemptAt = null, RecoveryAttemptUser = null, AdaptiveConnect3Remote = null, MeasureTargets = null, MeasureRuns = null };
+        }
         ColituAdaptiveConnect3.SetRemote(false);
         try
         {
@@ -942,7 +1038,7 @@ public sealed partial class ColituVpnService : IColituKillSwitchControl
     }
 
     /// <summary>Stops the core and removes its generated config files, which contain the server credentials.</summary>
-    private static async Task StopCoreAsync()
+    private protected virtual async Task StopCoreAsync()
     {
         // csl-client first (it also deletes the credential file); it only talks to the core.
         ColituCsl.Instance.Stop();
@@ -962,6 +1058,12 @@ public sealed partial class ColituVpnService : IColituKillSwitchControl
             }
         }
     }
+
+    /// <summary>Points Windows at the local proxy, or (<paramref name="off"/>) gives the previous setting back.</summary>
+    private protected virtual Task<bool> SetSystemProxyAsync(bool off) => SysProxyHandler.UpdateSysProxy(_config, off);
+
+    /// <summary>Waits of the reconnect loops.</summary>
+    private protected virtual Task PauseAsync(TimeSpan time) => Task.Delay(time);
 
     private static string FirstNonEmpty(params string?[] values)
     {
@@ -1053,7 +1155,10 @@ public sealed partial class ColituVpnService : IColituKillSwitchControl
         {
             _verifiedNetwork = ColituNetwork.PhysicalNetworkFingerprint();
         }
-        _session = _session with { Status = status, ConnectedAt = ConnectedAt };
+        lock (_sessionGate)
+        {
+            _session = _session with { Status = status, ConnectedAt = ConnectedAt };
+        }
         SaveState();
         StatusChanged?.Invoke(status);
     }
@@ -1132,16 +1237,19 @@ public sealed partial class ColituVpnService : IColituKillSwitchControl
 
     private void SaveState()
     {
-        _session = _session with
+        lock (_sessionGate)
         {
-            Status = Status,
-            SelectedServerId = SelectedServer?.Id ?? _session.SelectedServerId,
-            ConnectedAt = ConnectedAt,
-            SelectionMode = _session.SelectionMode,
-            Preferences = _session.Preferences.Normalize(),
-            AdaptiveMemory = _adaptive.Snapshot(DateTimeOffset.UtcNow),
-            FingerprintMemory = _fpMemory.Snapshot()
-        };
+            _session = _session with
+            {
+                Status = Status,
+                SelectedServerId = SelectedServer?.Id ?? _session.SelectedServerId,
+                ConnectedAt = ConnectedAt,
+                SelectionMode = _session.SelectionMode,
+                Preferences = _session.Preferences.Normalize(),
+                AdaptiveMemory = _adaptive.Snapshot(DateTimeOffset.UtcNow),
+                FingerprintMemory = _fpMemory.Snapshot()
+            };
+        }
         // The UI and the watchdog (thread pool) both save; one writer at a time, never a torn file.
         lock (_stateLock)
         {

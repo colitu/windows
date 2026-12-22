@@ -12,7 +12,7 @@ using ServiceLib.Helper;
 
 namespace v2rayN.Services;
 
-public sealed partial class ColituVpnService
+public partial class ColituVpnService
 {
     // ── Warm spare: a second path inside the running core ──────────────────
     /// <summary>The spare's settings may take this long; after that the connect goes on without them.</summary>

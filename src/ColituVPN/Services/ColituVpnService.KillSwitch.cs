@@ -12,7 +12,7 @@ using ServiceLib.Helper;
 
 namespace v2rayN.Services;
 
-public sealed partial class ColituVpnService
+public partial class ColituVpnService
 {
     // ── Kill switch ────────────────────────────────────────────────────────
     // The Colitu kill-switch service (ColituKillSwitchService.exe, LocalSystem) owns persistent WFP
@@ -56,7 +56,7 @@ public sealed partial class ColituVpnService
     /// refresh goes on in the background: waiting for it only cost the resolver timeouts (4 s per
     /// connect after a crash or a reboot with auto-connect).
     /// </summary>
-    private Task RefreshAppPinsAsync(CancellationToken token)
+    private protected virtual Task RefreshAppPinsAsync(CancellationToken token)
     {
         var hosts = PinnedAppHosts().Where(host => !string.IsNullOrWhiteSpace(host)).ToList();
         var refresh = ColituPinnedHosts.RefreshAsync(hosts, token);
@@ -82,7 +82,7 @@ public sealed partial class ColituVpnService
     }
 
     /// <summary>True while the kill switch is blocking traffic outside the VPN.</summary>
-    public bool KillSwitchEngaged => _serviceArmed || _dynamicKillSwitch.IsEngaged;
+    public virtual bool KillSwitchEngaged => _serviceArmed || _dynamicKillSwitch.IsEngaged;
 
     /// <summary>The internet stays blocked because Colitu closed while connected (crash, power loss).</summary>
     public bool KillSwitchHeldAfterCrash => _hold.HeldFromPreviousRun;
@@ -118,48 +118,60 @@ public sealed partial class ColituVpnService
     /// Arms (or re-arms with the current allow list) the kill switch. Re-arming replaces the
     /// filters in one WFP transaction, so there is no open moment between two allow lists.
     /// </summary>
-    private async Task<bool> EngageKillSwitchAsync(string reason)
+    private protected async Task<bool> EngageKillSwitchAsync(string reason)
     {
         await _killSwitchLock.WaitAsync();
         try
         {
-            var preferences = Preferences;
-            var tun = EffectiveTunMode;
-            // Known once this connection's settings are imported (the server's country decides the regional rule).
-            var directRouting = _killSwitchServers != null && RussianSitesDirect();
-            var arm = BuildKillSwitchArm(preferences, tun, _killSwitchServers, directRouting, BootstrapResolvers,
-                keepAfterReboot: preferences.AutoConnectEnabled && LaunchAtStartup, portHopping: _killSwitchPortHopping);
-
-            if (_killSwitchService.ServiceInstalled)
+            if (_userDisconnected || !Preferences.KillSwitchEnabled)
             {
-                try
-                {
-                    var response = await _killSwitchService.ArmAsync(arm, reason);
-                    if (response.Ok && response.Status?.Armed == true)
-                    {
-                        _serviceArmed = true;
-                        if (_dynamicKillSwitch.IsEngaged)
-                        {
-                            _dynamicKillSwitch.Release();
-                        }
-                        LogConnection($"Kill switch armed by the service ({reason}; {response.Status.Filters} filters, cores={arm.CoreAccess}, endpoints={arm.Endpoints?.Count ?? 0}, split={arm.SplitMode})");
-                        WarnProxyModeOnce(tun);
-                        return true;
-                    }
-                    LogConnection($"Kill-switch service refused to arm: {response.Error}");
-                }
-                catch (Exception ex) when (ex is ColituKillSwitchUnavailableException or ArgumentException)
-                {
-                    LogConnection($"Kill-switch service unavailable: {ex.Message}");
-                }
+                // The user disconnected or turned it off while this waited: arming now would leave the internet closed.
+                LogConnection($"Kill switch not armed ({reason}): no longer wanted");
+                return false;
             }
-
-            return EngageDynamicFallback(reason, preferences, tun);
+            return await ArmFiltersAsync(reason);
         }
         finally
         {
             _killSwitchLock.Release();
         }
+    }
+
+    /// <summary>Under <see cref="_killSwitchLock"/>.</summary>
+    private protected virtual async Task<bool> ArmFiltersAsync(string reason)
+    {
+        var preferences = Preferences;
+        var tun = EffectiveTunMode;
+        // Known once this connection's settings are imported (the server's country decides the regional rule).
+        var directRouting = _killSwitchServers != null && RussianSitesDirect();
+        var arm = BuildKillSwitchArm(preferences, tun, _killSwitchServers, directRouting, BootstrapResolvers,
+            keepAfterReboot: preferences.AutoConnectEnabled && LaunchAtStartup, portHopping: _killSwitchPortHopping);
+
+        if (_killSwitchService.ServiceInstalled)
+        {
+            try
+            {
+                var response = await _killSwitchService.ArmAsync(arm, reason);
+                if (response.Ok && response.Status?.Armed == true)
+                {
+                    _serviceArmed = true;
+                    if (_dynamicKillSwitch.IsEngaged)
+                    {
+                        _dynamicKillSwitch.Release();
+                    }
+                    LogConnection($"Kill switch armed by the service ({reason}; {response.Status.Filters} filters, cores={arm.CoreAccess}, endpoints={arm.Endpoints?.Count ?? 0}, split={arm.SplitMode})");
+                    WarnProxyModeOnce(tun);
+                    return true;
+                }
+                LogConnection($"Kill-switch service refused to arm: {response.Error}");
+            }
+            catch (Exception ex) when (ex is ColituKillSwitchUnavailableException or ArgumentException)
+            {
+                LogConnection($"Kill-switch service unavailable: {ex.Message}");
+            }
+        }
+
+        return EngageDynamicFallback(reason, preferences, tun);
     }
 
     private bool EngageDynamicFallback(string reason, ColituVpnPreferences preferences, bool tun)
@@ -219,38 +231,44 @@ public sealed partial class ColituVpnService
         try
         {
             _hold.Released();
-            if (_serviceArmed)
-            {
-                try
-                {
-                    var response = await _killSwitchService.DisarmAsync(reason);
-                    _serviceArmed = !response.Ok;
-                    LogConnection(response.Ok ? $"Kill switch released by the service ({reason})" : $"Kill-switch service could not disarm: {response.Error}");
-                }
-                catch (ColituKillSwitchUnavailableException ex)
-                {
-                    // The service is gone; its filters are persistent, so remove them here (the app is elevated).
-                    LogConnection($"Kill-switch service unavailable while releasing ({ex.Message}); removing its filters directly");
-                    try
-                    {
-                        new Colitu.KillSwitch.WfpFirewall().RemoveFilters();
-                        _serviceArmed = false;
-                    }
-                    catch (Exception removeError)
-                    {
-                        LogConnection($"Removing the kill-switch filters failed: {removeError.Message}");
-                    }
-                }
-            }
-            if (_dynamicKillSwitch.IsEngaged)
-            {
-                _dynamicKillSwitch.Release();
-                LogConnection($"Kill switch released ({reason})");
-            }
+            await DisarmFiltersAsync(reason);
         }
         finally
         {
             _killSwitchLock.Release();
+        }
+    }
+
+    /// <summary>Under <see cref="_killSwitchLock"/>.</summary>
+    private protected virtual async Task DisarmFiltersAsync(string reason)
+    {
+        if (_serviceArmed)
+        {
+            try
+            {
+                var response = await _killSwitchService.DisarmAsync(reason);
+                _serviceArmed = !response.Ok;
+                LogConnection(response.Ok ? $"Kill switch released by the service ({reason})" : $"Kill-switch service could not disarm: {response.Error}");
+            }
+            catch (ColituKillSwitchUnavailableException ex)
+            {
+                // The service is gone; its filters are persistent, so remove them here (the app is elevated).
+                LogConnection($"Kill-switch service unavailable while releasing ({ex.Message}); removing its filters directly");
+                try
+                {
+                    new Colitu.KillSwitch.WfpFirewall().RemoveFilters();
+                    _serviceArmed = false;
+                }
+                catch (Exception removeError)
+                {
+                    LogConnection($"Removing the kill-switch filters failed: {removeError.Message}");
+                }
+            }
+        }
+        if (_dynamicKillSwitch.IsEngaged)
+        {
+            _dynamicKillSwitch.Release();
+            LogConnection($"Kill switch released ({reason})");
         }
     }
 
@@ -365,7 +383,7 @@ public sealed partial class ColituVpnService
     }
 
     /// <summary>The core process ended by itself (crash, killed): close the gap now, then recover.</summary>
-    private void OnCoreExited()
+    private protected void OnCoreExited()
     {
         if (Status != ColituVpnStatus.Connected || _userDisconnected)
         {

@@ -269,7 +269,7 @@ public sealed class ColituAuthService
     /// code is exchanged like a password login (tokens, MFA challenge, device registration).
     /// Throws <see cref="OperationCanceledException"/> when cancelled.
     /// </summary>
-    public async Task<ColituAuthResult> BrowserSignInAsync(string provider, CancellationToken ct)
+    public async Task<ColituAuthResult> BrowserSignInAsync(string provider, CancellationToken ct, string? invite = null)
     {
         var verifier = ColituBrowserSignIn.NewVerifier();
         var state = ColituBrowserSignIn.NewState();
@@ -281,7 +281,7 @@ public sealed class ColituAuthService
         using (var listener = new ColituLoopbackListener(state, page))
         {
             redirect = listener.RedirectUri;
-            var url = ColituBrowserSignIn.StartUrl(provider, ColituBrowserSignIn.Challenge(verifier), redirect, state, Loc.I.Language);
+            var url = ColituBrowserSignIn.StartUrl(provider, ColituBrowserSignIn.Challenge(verifier), redirect, state, Loc.I.Language, invite);
             if (url == null || !ColituShell.OpenUrl(url, allowMail: false))
             {
                 return ColituAuthResult.Fail(Loc.I["err.generic"]);
@@ -629,6 +629,7 @@ public sealed class ColituAuthService
             // Requests and refreshes still running for the previous session must not touch it.
             Interlocked.Increment(ref _sessionGeneration);
             _session = new ColituSession { PendingEmail = email };
+            ColituGeckoStore.Instance.ForgetAccount();
             PendingVerification = false;
             SaveTokens(tokens.AccessToken, tokens.RefreshToken);
             try
@@ -1225,6 +1226,7 @@ public sealed class ColituAuthService
         // Cached connection settings carry this account's server credentials.
         ColituVpnService.DeleteConfigCache();
         ColituVpnService.DeleteRecoverySet();
+        ColituGeckoStore.Instance.ForgetAccount();
         ColituSupportService.DeleteDownloads();
     }
 

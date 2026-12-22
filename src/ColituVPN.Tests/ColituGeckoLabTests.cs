@@ -1,5 +1,7 @@
 using System.Diagnostics;
 using System.IO;
+using System.Net;
+using System.Net.Http;
 using AwesomeAssertions;
 using v2rayN.Services;
 using Xunit;
@@ -11,7 +13,8 @@ namespace v2rayN.Tests;
 /// gecko-client binary and COLITU_GECKO_LAB_CONFIG a file with a lab configuration (the exact bytes <c>GET /gecko/config</c>
 /// returns) for a Gecko server the caller started, COLITU_GECKO_LAB_CONFIG_SIG its signature (the header value)
 /// and COLITU_GECKO_LAB_CONFIG_KEY the public key to pin instead of the production one (<c>id=hex</c>). Optional:
-/// COLITU_GECKO_LAB_OUT (log file). gecko-client gets the command line and standard input
+/// COLITU_GECKO_LAB_OUT (log file), COLITU_GECKO_LAB_DEVICE (<c>seed,public</c> of the key the tickets are bound to)
+/// and COLITU_GECKO_LAB_URL (fetched through the tunnel; its answer goes to the log file). gecko-client gets the command line and standard input
 /// <see cref="ColituGecko"/> builds; the test waits for the verdict, hands over the configuration
 /// again (<c>config_b64</c>) and stops it.
 /// </summary>
@@ -25,8 +28,9 @@ public class ColituGeckoLabTests
     {
         Assert.SkipWhen(Env("COLITU_GECKO_LAB_CLIENT") == null || Env("COLITU_GECKO_LAB_CONFIG") == null || Env("COLITU_GECKO_LAB_CONFIG_SIG") == null || Env("COLITU_GECKO_LAB_CONFIG_KEY") == null, "local Gecko lab not set up");
         var output = new List<string>();
+        var device = Env("COLITU_GECKO_LAB_DEVICE")?.Split(',') is [var seed, var pub] ? new ColituGeckoDeviceKey(seed, pub) : null;
         var body = await File.ReadAllBytesAsync(Env("COLITU_GECKO_LAB_CONFIG")!, TestContext.Current.CancellationToken);
-        var config = ColituGeckoRules.Sign(body, Env("COLITU_GECKO_LAB_CONFIG_SIG"))!;
+        var config = ColituGeckoRules.Sign(body, Env("COLITU_GECKO_LAB_CONFIG_SIG"))! with { DeviceKey = device?.Public };
         if (Env("COLITU_GECKO_LAB_CONFIG_KEY")!.Split('=') is [var configId, var configKey] && int.TryParse(configId, out var configKeyId))
         {
             ColituGeckoRules.TestConfigKeys = new Dictionary<int, string> { [configKeyId] = configKey };
@@ -46,10 +50,18 @@ public class ColituGeckoLabTests
             var launch = new ColituGeckoLaunch(inbound.Port, inbound.User, inbound.Password);
             output.Add("args: " + string.Join(" ", ColituGeckoRules.Arguments(launch)));
             var watch = Stopwatch.StartNew();
-            var run = ColituGecko.Instance.Start(launch, config, null, line => { lock (output) output.Add(line); });
+            var run = ColituGecko.Instance.Start(launch, config, null, line => { lock (output) output.Add(line); }, device, "lab-network");
             var verdict = await run.Ready.WaitAsync(TimeSpan.FromSeconds(20), TestContext.Current.CancellationToken);
             output.Add($"verdict: '{verdict}' after {watch.ElapsedMilliseconds} ms (pid {run.ProcessId})");
             verdict.Should().Be("");
+            if (Env("COLITU_GECKO_LAB_URL") is { } url)
+            {
+                using var http = new HttpClient(new SocketsHttpHandler
+                {
+                    Proxy = new WebProxy($"socks5://127.0.0.1:{inbound.Port}") { Credentials = new NetworkCredential(inbound.User, inbound.Password) }
+                }) { Timeout = TimeSpan.FromSeconds(15) };
+                output.Add("answer: " + (await http.GetStringAsync(url, TestContext.Current.CancellationToken)).ReplaceLineEndings(" "));
+            }
             ColituGecko.Instance.SendConfig(config).Should().BeTrue();
             await Task.Delay(1000, TestContext.Current.CancellationToken);
             ColituGecko.Instance.Running.Should().BeTrue();

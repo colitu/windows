@@ -105,6 +105,7 @@ try {
         if ($LASTEXITCODE -ne 0) { throw "commit $($gecko.commit) is not in $geckoSource." }
         $geckoHead = (git -C $geckoRepo rev-parse HEAD).Trim()
         if ($geckoHead -ne $gecko.commit) { throw "checkout is at $geckoHead, cores.json pins $($gecko.commit) for gecko-client." }
+        if ($gecko.go) { [Environment]::SetEnvironmentVariable("GOTOOLCHAIN", $gecko.go) }
         Push-Location $geckoRepo
         try {
             Write-Host "colitu-gecko $($geckoHead.Substring(0, 12)) (gecko-client) with $(go version)" -ForegroundColor Cyan

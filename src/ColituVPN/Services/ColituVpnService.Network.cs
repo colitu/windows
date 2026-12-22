@@ -12,7 +12,7 @@ using ServiceLib.Helper;
 
 namespace v2rayN.Services;
 
-public sealed partial class ColituVpnService
+public partial class ColituVpnService
 {
     /// <summary>The access network was replaced: the old client network no longer describes this PC.</summary>
     private void ForgetClientNetwork()
@@ -22,7 +22,10 @@ public sealed partial class ColituVpnService
         {
             return;
         }
-        _session = _session with { ClientNetwork = null };
+        lock (_sessionGate)
+        {
+            _session = _session with { ClientNetwork = null };
+        }
         SaveState();
         LogConnection($"access network replaced, client network {old} unknown until the next server list");
     }
@@ -130,10 +133,20 @@ public sealed partial class ColituVpnService
             }
             await Task.Delay(ColituResumeWait.PollInterval);
         }
-        // One check at a time with the watchdog, or both could start a reconnect.
-        if (Interlocked.Exchange(ref _watchdogBusy, 1) == 1)
+        await CheckAfterResumeAsync(sinceWake);
+    }
+
+    private protected async Task CheckAfterResumeAsync(Stopwatch sinceWake)
+    {
+        // One check at a time with the watchdog, or both could start a reconnect. The check that runs
+        // may have started before the sleep and count one miss only: wait for it, then look.
+        while (Interlocked.Exchange(ref _watchdogBusy, 1) == 1)
         {
-            return;
+            if (!CanHeal() || sinceWake.Elapsed > TimeSpan.FromMinutes(2))
+            {
+                return;
+            }
+            await PauseAsync(TimeSpan.FromMilliseconds(500));
         }
         try
         {
@@ -141,9 +154,10 @@ public sealed partial class ColituVpnService
             {
                 return;
             }
-            var (port, credentials) = TunnelCheckTarget();
-            var probe = await ProbeThroughLocalProxyAsync(port, credentials: credentials);
-            if (!probe.Success && CanHeal())
+            var tunnel = ConnectedAt;
+            var probe = await ProbeAfterResumeAsync();
+            // The answer is about the tunnel that was checked, not about one the user got meanwhile.
+            if (!probe.Success && CanHeal() && ConnectedAt == tunnel)
             {
                 // Connections to the server died while the computer slept.
                 await RecoverTunnelAsync($"Tunnel check after resume failed: {probe.Detail}", dropReason: ColituAcSpec.ResumeReason);
@@ -157,6 +171,12 @@ public sealed partial class ColituVpnService
         {
             Interlocked.Exchange(ref _watchdogBusy, 0);
         }
+    }
+
+    private protected virtual Task<ColituTrafficProbeResult> ProbeAfterResumeAsync()
+    {
+        var (port, credentials) = TunnelCheckTarget();
+        return ProbeThroughLocalProxyAsync(port, credentials: credentials);
     }
 
     /// <summary>The tunnel is back after a recovery: recovery_ms, and a protocol switch when another transport carries it now.</summary>
@@ -211,7 +231,7 @@ public sealed partial class ColituVpnService
                 catch (Exception ex)
                 {
                     LogConnection($"Automatic reconnect attempt {attempt} failed: {ex.Message}");
-                    await Task.Delay(TimeSpan.FromSeconds(attempt * 3));
+                    await PauseAsync(TimeSpan.FromSeconds(attempt * 3));
                     if (Status is ColituVpnStatus.Connected or ColituVpnStatus.Connecting || _connectionLock.CurrentCount == 0)
                     {
                         // The user connected (or is connecting) meanwhile: the next attempt would cancel
@@ -239,7 +259,7 @@ public sealed partial class ColituVpnService
             // the same node every 20 s. A server the user picked stays the target.
             while (!_userDisconnected && KillSwitchEngaged && Status == ColituVpnStatus.Error)
             {
-                await Task.Delay(TimeSpan.FromSeconds(20));
+                await PauseAsync(TimeSpan.FromSeconds(20));
                 if (_userDisconnected || !KillSwitchEngaged || Status != ColituVpnStatus.Error || _connectionLock.CurrentCount == 0)
                 {
                     continue;

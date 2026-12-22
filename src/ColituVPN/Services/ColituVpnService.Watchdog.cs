@@ -12,7 +12,7 @@ using ServiceLib.Helper;
 
 namespace v2rayN.Services;
 
-public sealed partial class ColituVpnService
+public partial class ColituVpnService
 {
     // ── Health watch: keep the tunnel working ──────────────────────────────
     private void StartWatchdog()
@@ -33,7 +33,7 @@ public sealed partial class ColituVpnService
         NetworkChange.NetworkAddressChanged += (_, _) => _networkChangeDebounce?.Change(TimeSpan.FromSeconds(3), Timeout.InfiniteTimeSpan);
     }
 
-    private async Task WatchdogTickAsync()
+    internal async Task WatchdogTickAsync()
     {
         // The timer fires every second while a probe can take up to 14 s: one tick at a time,
         // or two overlapping ticks would both start an automatic reconnect.
@@ -68,7 +68,7 @@ public sealed partial class ColituVpnService
         // (and every probe through its loopback inbound) keeps answering, and the TUN routes
         // that kept traffic in the tunnel are gone. OnCoreExited may have skipped it while a
         // check was running, so the tick looks for it too.
-        if (!CoreManager.Instance.IsCoreRunning || CoreManager.Instance.HasPreCoreExited)
+        if (!CoreAlive)
         {
             await RecoverTunnelAsync("VPN core stopped unexpectedly", coreStopped: true);
             return;
@@ -76,6 +76,9 @@ public sealed partial class ColituVpnService
 
         await WatchTrafficAsync(Environment.TickCount64);
     }
+
+    /// <summary>The core (and its TUN front, when there is one) runs.</summary>
+    private protected virtual bool CoreAlive => CoreManager.Instance.IsCoreRunning && !CoreManager.Instance.HasPreCoreExited;
 
     private bool CanWatch() => CanHeal();
 
@@ -101,7 +104,7 @@ public sealed partial class ColituVpnService
         }
     }
 
-    private async Task OnWatchHealthyAsync(long now)
+    private protected async Task OnWatchHealthyAsync(long now)
     {
         _failedChecks = 0;
         _offlineVerdicts = 0;
@@ -134,7 +137,7 @@ public sealed partial class ColituVpnService
             return false;
         }
         var (port, credentials) = TunnelCheckTarget();
-        var answered = await ColituAdBlock.AnyServerAnswersAsync(ColituAdBlockDohServers, port, credentials, TimeSpan.FromSeconds(6));
+        var answered = await AdBlockDnsAnswersAsync(port, credentials);
         if (!CanHeal())
         {
             return false;
@@ -153,10 +156,17 @@ public sealed partial class ColituVpnService
             ? "Ad-blocking DNS servers do not answer; ad blocking paused, normal DNS until they are back"
             : "Ad-blocking DNS servers answer again; ad blocking back on");
         await ApplyRuntimePreferencesAsync(preferences);
-        await TryRestartCoreAsync(paused ? "ad-blocking DNS paused" : "ad-blocking DNS back");
+        if (!await TryRestartCoreAsync(paused ? "ad-blocking DNS paused" : "ad-blocking DNS back"))
+        {
+            // Without this nobody looked at the tunnel again: "Reconnecting" for ever.
+            await OnTunnelLostAsync();
+        }
         Notice?.Invoke(paused ? "warn.adBlockPaused" : "info.adBlockBack");
         return true;
     }
+
+    private protected virtual Task<bool> AdBlockDnsAnswersAsync(int port, NetworkCredential? credentials) =>
+        ColituAdBlock.AnyServerAnswersAsync(ColituAdBlockDohServers, port, credentials, TimeSpan.FromSeconds(6));
 
     private Task OnWatchOfflineAsync()
     {
@@ -219,7 +229,7 @@ public sealed partial class ColituVpnService
     /// the primary alone (colitu-verify) and the normal path are checked at once; see <see cref="ColituTunnelWatch"/>.
     /// Between the rounds the spare's own health is probed and a replacement swapped in when quiet.
     /// </summary>
-    private async Task WatchTrafficAsync(long now)
+    private protected virtual async Task WatchTrafficAsync(long now)
     {
         SampleTraffic(now);
         var sinceConnect = ConnectedAt is { } at ? DateTimeOffset.Now - at : TimeSpan.Zero;

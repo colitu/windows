@@ -12,7 +12,7 @@ using ServiceLib.Helper;
 
 namespace v2rayN.Services;
 
-public sealed partial class ColituVpnService
+public partial class ColituVpnService
 {
     /// <summary>
     /// Reconnects to <paramref name="server"/> (the node the tunnel ran through) without a notice;
@@ -92,7 +92,7 @@ public sealed partial class ColituVpnService
     /// <param name="deferAs">The watcher verdict this recovery answers; when nothing could be done now, it is kept for the next miss.</param>
     /// <param name="spareOnOtherServer">The warm spare that died with the primary ran on another server.</param>
     /// <param name="dropReason">The reason the drop and recovery events carry instead of the one read from <paramref name="reason"/> (a recovery after the computer woke up).</param>
-    private async Task RecoverTunnelAsync(string reason, bool coreStopped = false, ColituWatchAction? deferAs = null, bool spareOnOtherServer = false, string? dropReason = null)
+    private protected async Task RecoverTunnelAsync(string reason, bool coreStopped = false, ColituWatchAction? deferAs = null, bool spareOnOtherServer = false, string? dropReason = null)
     {
         if (!ColituNetwork.HasPhysicalNetwork())
         {
@@ -247,7 +247,7 @@ public sealed partial class ColituVpnService
     /// TCP connects outside the tunnel (pinned to the physical adapter) to the server and to
     /// <see cref="PathReferences"/>; logged, so a drop can be told apart afterwards too.
     /// </summary>
-    private async Task<ColituPathState> DiagnosePathAsync()
+    private protected virtual async Task<ColituPathState> DiagnosePathAsync()
     {
         try
         {
@@ -366,6 +366,11 @@ public sealed partial class ColituVpnService
             // Disconnect, a server switch and Windows shutting down cancel it like a connect.
             var attempt = _connectCts = new CancellationTokenSource();
             token = attempt.Token;
+            if (_userDisconnected)
+            {
+                // Pressed just before this attempt could be cancelled.
+                return ColituCoreRestartOutcome.Skipped;
+            }
             SetStatus(ColituVpnStatus.Reconnecting);
             LogConnection($"Restarting the VPN core on the same server ({reason})");
             _lastCoreMessage = null;

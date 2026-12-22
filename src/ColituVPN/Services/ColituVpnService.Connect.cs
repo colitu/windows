@@ -12,7 +12,7 @@ using ServiceLib.Helper;
 
 namespace v2rayN.Services;
 
-public sealed partial class ColituVpnService
+public partial class ColituVpnService
 {
     /// <param name="quick">
     /// An automatic reconnect: no preference call and at most 3 s for the panel's settings before
@@ -21,13 +21,29 @@ public sealed partial class ColituVpnService
     /// </param>
     private async Task ConnectCoreAsync(ColituVpnServer? server, bool quick = false)
     {
-        if (server is { Available: false })
+        try
         {
-            throw new ColituConnectException(Loc.I["err.unreachable"]);
-        }
+            if (server is { Available: false })
+            {
+                throw new ColituConnectException(Loc.I["err.unreachable"]);
+            }
 
-        EnsureAdministratorForVpn();
-        await EnsureCoreReadyAsync();
+            EnsureAdministratorForVpn();
+            await EnsureCoreReadyAsync();
+        }
+        catch (Exception ex) when (Status == ColituVpnStatus.Reconnecting)
+        {
+            // A switch or reconnect has stopped the old tunnel already: an error the user sees, not "Reconnecting" for ever.
+            LastError = FriendlyConnectionError(ex);
+            LogConnection($"Connection not started: {ex.Message}");
+            await _hold.ConnectFailedAsync(Preferences.KillSwitchEnabled, devicePaused: false, noPlan: false);
+            await SetSystemProxyAsync(true);
+            await RestoreProxyPreferenceAsync();
+            ConnectedServer = null;
+            ConnectedAt = null;
+            SetStatus(ColituVpnStatus.Error);
+            throw;
+        }
         _connectCts?.Cancel();
         var attempt = _connectCts = new CancellationTokenSource();
         var token = attempt.Token;
@@ -75,12 +91,18 @@ public sealed partial class ColituVpnService
 
         try
         {
+            if (_userDisconnected)
+            {
+                // Disconnect was pressed before this attempt could be cancelled (the old core was still stopping).
+                attempt.Cancel();
+            }
+            token.ThrowIfCancellationRequested();
             LogConnection($"Connecting to {(server == null ? "best server" : $"server id={server.Id}, name={server.Name}")}");
             // Wi-Fi just reconnected (or the PC woke up): give the adapter a moment to get its
             // address and route instead of failing every transport in a row.
             for (var waited = 0; waited < 20 && !(ColituNetwork.HasPhysicalNetwork() && ColituNetwork.HasDefaultRoute()); waited++)
             {
-                await Task.Delay(1000, token);
+                await PauseAsync(TimeSpan.FromSeconds(1)).WaitAsync(token);
             }
             _linkKind = null;
             _networkKey = CurrentNetworkKey();
@@ -114,7 +136,7 @@ public sealed partial class ColituVpnService
                 var wasEngaged = KillSwitchEngaged;
                 var engaged = await EngageKillSwitchAsync(EffectiveTunMode ? "TUN connecting" : "proxy connecting");
                 killSwitchEngagedHere = engaged && !wasEngaged;
-                if (!engaged && EffectiveTunMode)
+                if (!engaged && EffectiveTunMode && !_userDisconnected)
                 {
                     Notice?.Invoke("err.killSwitch");
                 }
@@ -444,7 +466,7 @@ public sealed partial class ColituVpnService
             LogConnection("Connection attempt cancelled");
             await _hold.ConnectCancelledAsync(killSwitchEngagedHere);
             await StopCoreAsync();
-            await SysProxyHandler.UpdateSysProxy(_config, true);
+            await SetSystemProxyAsync(true);
             await RestoreProxyPreferenceAsync();
             await RestoreRoutingPreferenceAsync();
             ConnectedServer = null;
@@ -480,7 +502,7 @@ public sealed partial class ColituVpnService
                 LogConnection("Connection failed: the kill switch stays armed (fail-closed) until a retry connects or the user disconnects");
             }
             await StopCoreAsync();
-            await SysProxyHandler.UpdateSysProxy(_config, true);
+            await SetSystemProxyAsync(true);
             await RestoreProxyPreferenceAsync();
             await RestoreRoutingPreferenceAsync();
             ConnectedServer = null;

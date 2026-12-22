@@ -12,7 +12,7 @@ using ServiceLib.Helper;
 
 namespace v2rayN.Services;
 
-public sealed partial class ColituVpnService
+public partial class ColituVpnService
 {
     // ── Recovery set (Adaptive Connect 3.0) ────────────────────────────────
     // GET /client/recovery: up to four config envelopes, fetched in the background next to the
@@ -90,7 +90,10 @@ public sealed partial class ColituVpnService
             {
                 return;
             }
-            _session = _session with { RecoveryAttemptAt = now, RecoveryAttemptUser = user };
+            lock (_sessionGate)
+            {
+                _session = _session with { RecoveryAttemptAt = now, RecoveryAttemptUser = user };
+            }
             SaveState();
             try
             {

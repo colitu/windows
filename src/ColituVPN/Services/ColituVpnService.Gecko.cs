@@ -12,7 +12,7 @@ using ServiceLib.Helper;
 
 namespace v2rayN.Services;
 
-public sealed partial class ColituVpnService
+public partial class ColituVpnService
 {
     // ── ColituGecko (its own protocol, ColituGecko) ────────────────────────
     /// <summary>The panel's last answer about Gecko (<see cref="ColituGeckoOffer.Unknown"/> before the first one).</summary>
@@ -84,12 +84,16 @@ public sealed partial class ColituVpnService
     }
 
     /// <summary>Asks the panel; keeps the answer in memory (offered or not even when the request failed: unknown).</summary>
-    private async Task<ColituGeckoConfigResult> LoadGeckoConfigAsync(CancellationToken token)
+    /// <param name="running">For the gecko-client that runs: bound to the key it was started with (none, if it has none).</param>
+    internal async Task<ColituGeckoConfigResult> LoadGeckoConfigAsync(CancellationToken token, bool running = false)
     {
+        var account = ColituGeckoStore.Instance.Account;
         ColituGeckoConfigResult result;
         try
         {
-            result = await ColituApiClient.Instance.GetGeckoConfigAsync(token).WaitAsync(TimeSpan.FromSeconds(8), token);
+            var deviceKey = running ? ColituGecko.Instance.DeviceKey
+                : ColituGeckoStore.Instance.DeviceKeyOr(() => ColituGeckoStore.MakeKey(ColituGecko.ExecutablePath))?.Public;
+            result = await AskGeckoConfigAsync(deviceKey, token).WaitAsync(TimeSpan.FromSeconds(8), token);
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested)
         {
@@ -101,6 +105,11 @@ public sealed partial class ColituVpnService
             LogConnection($"ColituGecko: settings request failed ({ex.GetType().Name})");
             result = new ColituGeckoConfigResult(ColituGeckoOffer.Unknown, null);
         }
+        if (account != ColituGeckoStore.Instance.Account)
+        {
+            // Asked for an account that left meanwhile.
+            return new ColituGeckoConfigResult(ColituGeckoOffer.Unknown, null);
+        }
         if (result.Offer == ColituGeckoOffer.Offered)
         {
             ColituGeckoReports.Instance.Resume();
@@ -110,12 +119,30 @@ public sealed partial class ColituVpnService
         _geckoConfig = result.Offer == ColituGeckoOffer.Unknown && _geckoConfig is { } last
             ? last.Signed != null ? last : new ColituGeckoConfigResult(last.Offer == ColituGeckoOffer.NotOffered ? ColituGeckoOffer.NotOffered : ColituGeckoOffer.Unavailable, null)
             : result;
+        if (account != ColituGeckoStore.Instance.Account)
+        {
+            // The account left between the check above and here.
+            _geckoConfig = null;
+            return new ColituGeckoConfigResult(ColituGeckoOffer.Unknown, null);
+        }
         LogConnection($"ColituGecko: panel answered {result.Offer}{(result.Reason != null ? $" ({result.Reason})" : "")}");
         if (before != GeckoOffer)
         {
             GeckoOfferChanged?.Invoke();
         }
         return result;
+    }
+
+    private protected virtual Task<ColituGeckoConfigResult> AskGeckoConfigAsync(string? deviceKey, CancellationToken token) =>
+        ColituApiClient.Instance.GetGeckoConfigAsync(deviceKey, token);
+
+    /// <summary>The account left: its configuration and offer go, and the next account is asked about anew.</summary>
+    internal void OnGeckoAccountForgotten()
+    {
+        _geckoConfig = null;
+        _geckoFetch = null;
+        Interlocked.Exchange(ref _geckoOfferChecked, 0);
+        GeckoOfferChanged?.Invoke();
     }
 
     /// <summary>
@@ -226,9 +253,18 @@ public sealed partial class ColituVpnService
             // No config that runs the TUN adapter sends gecko-client direct: its traffic would loop.
             _geckoFailure ??= "no TUN config took gecko-client's direct rule";
         }
-        if (_geckoFailure == null && _geckoConfig?.Signed == null)
+        // Read once: signing out drops it at any moment.
+        var signed = _geckoConfig?.Signed;
+        if (_geckoFailure == null && signed == null)
         {
             _geckoFailure = "Gecko settings unavailable";
+        }
+        var deviceKey = ColituGeckoStore.Instance.DeviceKey;
+        if (_geckoFailure == null && signed?.DeviceKey is { } bound && bound != deviceKey?.Public)
+        {
+            // Its tickets open nothing without that key: asked for again at the next connect.
+            _geckoConfig = null;
+            _geckoFailure = "the Gecko settings belong to a key this computer no longer has";
         }
         if (_geckoFailure is { } failure)
         {
@@ -236,8 +272,9 @@ public sealed partial class ColituVpnService
         }
         try
         {
-            _geckoRun = ColituGecko.Instance.Start(new ColituGeckoLaunch(plan.SocksPort, plan.SocksUser, plan.SocksPassword), _geckoConfig!.Signed!,
-                new ColituGeckoFloor(Preferences.GeckoMinIssued, Preferences.GeckoSkinRevs), LogConnection);
+            _geckoRun = ColituGecko.Instance.Start(new ColituGeckoLaunch(plan.SocksPort, plan.SocksUser, plan.SocksPassword), signed!,
+                new ColituGeckoFloor(Preferences.GeckoMinIssued, Preferences.GeckoSkinRevs), LogConnection,
+                deviceKey, _networkKey);
         }
         catch (Exception ex)
         {
@@ -265,7 +302,7 @@ public sealed partial class ColituVpnService
     /// <paramref name="manual"/>: the user picked ColituGecko; a skip or a failure throws the normal
     /// connect error instead (no silent switch to another protocol).
     /// </summary>
-    private async Task<bool> TryGeckoStepAsync(bool manual, string why, CancellationToken token)
+    private protected virtual async Task<bool> TryGeckoStepAsync(bool manual, string why, CancellationToken token)
     {
         if (_geckoTriedThisConnect)
         {
@@ -297,7 +334,7 @@ public sealed partial class ColituVpnService
         LogConnection($"ColituGecko: Gecko-only connection ({why})");
         ConnectStage = "connect.gecko";
         StatusChanged?.Invoke(Status);
-        _geckoOnly = true;
+        UseGeckoOnly();
         _geckoFailure = null;
         _attemptProtocol = ColituGeckoRules.Protocol;
         _attemptNodeId = null;
@@ -352,6 +389,9 @@ public sealed partial class ColituVpnService
         }
     }
 
+    /// <summary>From here on this connect runs the Gecko-only profile.</summary>
+    private protected void UseGeckoOnly() => _geckoOnly = true;
+
     /// <summary>The Adaptive Connect journal records the Gecko step like the other steps (name <c>gecko</c>).</summary>
     private void JournalGeckoStep(bool manual, string why, bool ok, string? reason, long ms, bool skipped = false)
     {
@@ -378,7 +418,7 @@ public sealed partial class ColituVpnService
     /// gecko-client of a Gecko-only connection exited: nothing carries the traffic, so the Gecko-only
     /// core is started again; if that fails the connection is set up again (Adaptive Connect or the pick).
     /// </summary>
-    private void OnGeckoExited(string reason)
+    private protected void OnGeckoExited(string reason)
     {
         if (Status != ColituVpnStatus.Connected || _userDisconnected || !_geckoOnly)
         {
@@ -391,10 +431,23 @@ public sealed partial class ColituVpnService
         {
             try
             {
-                if (!await TryRestartCoreAsync("ColituGecko restart", quick: true) && !_userDisconnected && _geckoOnly)
+                // Another restart may hold the connection lock (this one is skipped then): try again
+                // until a gecko-client runs or the connection is no longer this one.
+                for (var attempt = 0; attempt < 5 && _geckoRun == null && _geckoOnly && Status == ColituVpnStatus.Connected && !_userDisconnected; attempt++)
                 {
-                    LogConnection("ColituGecko: the restart did not bring it back; connecting again");
-                    await ReconnectAsync(quick: true);
+                    var outcome = await TryRestartCoreOutcomeAsync("ColituGecko restart", quick: true);
+                    if (outcome == ColituCoreRestartOutcome.Restarted)
+                    {
+                        return;
+                    }
+                    if (outcome == ColituCoreRestartOutcome.Failed)
+                    {
+                        // The usual recovery: kill switch, three attempts, and the user is told.
+                        LogConnection("ColituGecko: the restart did not bring it back; connecting again");
+                        await OnTunnelLostAsync();
+                        return;
+                    }
+                    await PauseAsync(TimeSpan.FromSeconds(2));
                 }
             }
             catch (Exception ex)
@@ -419,17 +472,20 @@ public sealed partial class ColituVpnService
     /// </summary>
     private void OnGeckoFloorChanged(long? issued, IReadOnlyDictionary<string, long>? revs)
     {
-        var current = _session.Preferences;
-        var next = ColituGeckoRules.MergeFloor(new ColituGeckoFloor(current.GeckoMinIssued, current.GeckoSkinRevs), issued, revs);
-        if (next.MinIssued == current.GeckoMinIssued && FloorEquals(next.SkinFloor, current.GeckoSkinRevs))
+        lock (_sessionGate)
         {
-            return;
+            var current = _session.Preferences;
+            var next = ColituGeckoRules.MergeFloor(new ColituGeckoFloor(current.GeckoMinIssued, current.GeckoSkinRevs), issued, revs);
+            if (next.MinIssued == current.GeckoMinIssued && FloorEquals(next.SkinFloor, current.GeckoSkinRevs))
+            {
+                return;
+            }
+            // Kept in the app's own state: a lower value than the stored one is not taken (F-14, F-15).
+            _session = _session with
+            {
+                Preferences = current with { GeckoMinIssued = next.MinIssued, GeckoSkinRevs = next.SkinFloor?.ToDictionary(r => r.Key, r => r.Value) }
+            };
         }
-        // Kept in the app's own state, never raised: a lower value than the stored one is not taken (F-14, F-15).
-        _session = _session with
-        {
-            Preferences = current with { GeckoMinIssued = next.MinIssued, GeckoSkinRevs = next.SkinFloor?.ToDictionary(r => r.Key, r => r.Value) }
-        };
         SaveState();
     }
 
@@ -454,7 +510,7 @@ public sealed partial class ColituVpnService
             try
             {
                 LogConnection($"ColituGecko: new configuration requested ({reason})");
-                var result = await LoadGeckoConfigAsync(CancellationToken.None);
+                var result = await LoadGeckoConfigAsync(CancellationToken.None, running: true);
                 if (result.Signed is { } signedConfig)
                 {
                     LogConnection(ColituGecko.Instance.SendConfig(signedConfig)

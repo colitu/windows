@@ -12,7 +12,7 @@ using ServiceLib.Helper;
 
 namespace v2rayN.Services;
 
-public sealed partial class ColituVpnService
+public partial class ColituVpnService
 {
     // ── CSL alpha (ColituCsl) ──────────────────────────────────────────────
     /// <summary>
@@ -118,7 +118,7 @@ public sealed partial class ColituVpnService
     }
 
     /// <summary>csl-client was on and exited: TCP has nowhere to go, so the core is restarted without CSL.</summary>
-    private void OnCslExited(string reason)
+    private protected void OnCslExited(string reason)
     {
         if (Status != ColituVpnStatus.Connected || _userDisconnected)
         {
@@ -136,7 +136,11 @@ public sealed partial class ColituVpnService
                 // until the running config has no CSL.
                 for (var attempt = 0; attempt < 5 && _cslApplied != null && Status == ColituVpnStatus.Connected && !_userDisconnected; attempt++)
                 {
-                    await TryRestartCoreAsync("CSL alpha off", quick: true);
+                    if (!await TryRestartCoreAsync("CSL alpha off", quick: true))
+                    {
+                        await OnTunnelLostAsync();
+                        return;
+                    }
                     if (_cslApplied != null)
                     {
                         await Task.Delay(TimeSpan.FromSeconds(2));

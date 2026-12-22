@@ -78,6 +78,13 @@ internal static class ColituGeckoRules
     /// </summary>
     internal static IReadOnlyDictionary<int, string>? TestSkinKeys { get; set; }
 
+    /// <summary>Names this computer's public key in a configuration request (<see cref="ColituGeckoDeviceKey"/>).</summary>
+    public const string DeviceKeyHeader = "X-Gecko-Device-Key";
+    /// <summary>gecko-client's network memory above this size is not kept.</summary>
+    public const int MaxMemoryChars = 256 * 1024;
+    /// <summary>How long gecko-client gets to close its sessions (the exit frees this device's place at once) before it is ended.</summary>
+    public static readonly TimeSpan CloseWait = TimeSpan.FromSeconds(1.5);
+
     private static readonly Regex HexKey = new("^[0-9a-f]{64}$", RegexOptions.CultureInvariant);
 
     private static readonly HashSet<string> NeedConfigReasons = new(StringComparer.Ordinal) { "half_life", "bootstrap", "expired" };
@@ -170,6 +177,9 @@ internal static class ColituGeckoRules
                 return new ColituGeckoEvent(kind, Revs: Revs(body["revs"]));
             case "lost":
                 return new ColituGeckoEvent(kind);
+            case "memory":
+                // gecko-client's own record of which entries failed on which network: stays on this computer.
+                return body["memory"] is JsonObject memory && memory.ToJsonString() is { Length: <= MaxMemoryChars } json ? new ColituGeckoEvent(kind, Memory: json) : null;
             default:
                 return null;
         }
@@ -265,9 +275,12 @@ internal static class ColituGeckoRules
     /// configuration as the exact response bytes (<c>config_b64</c>) with its signature
     /// (<c>config_sig</c>), and what the app kept from earlier runs: the highest accepted
     /// <c>issued</c> (<c>min_issued</c>) and the highest skin revisions (<c>skin_floor</c>), both left
-    /// out when there are none. One line.
+    /// out when there are none. Then the device key's seed, a name for the network the computer is on
+    /// (gecko-client keeps a keyed hash of it only) and what gecko-client remembered about networks
+    /// (<paramref name="memory"/>, a JSON object). One line.
     /// </summary>
-    public static string Secrets(ColituGeckoLaunch launch, ColituGeckoSignedConfig config, ColituGeckoFloor? floor = null)
+    public static string Secrets(ColituGeckoLaunch launch, ColituGeckoSignedConfig config, ColituGeckoFloor? floor = null,
+        ColituGeckoDeviceKey? deviceKey = null, string? network = null, string? memory = null)
     {
         var line = new JsonObject
         {
@@ -288,6 +301,18 @@ internal static class ColituGeckoRules
                 map[skin] = rev;
             }
             line["skin_floor"] = map;
+        }
+        if (deviceKey != null)
+        {
+            line["device_key"] = deviceKey.Seed;
+        }
+        if (!string.IsNullOrEmpty(network))
+        {
+            line["network"] = network;
+        }
+        if (memory != null && Parse(memory) is { } remembered)
+        {
+            line["memory"] = remembered;
         }
         return line.ToJsonString() + "\n";
     }
@@ -651,9 +676,10 @@ public sealed class ColituGeckoCooldown
 
 /// <summary>
 /// A configuration as the panel sent it: the exact response bytes (a secret: memory only, never logged)
-/// and the <c>X-Gecko-Config-Signature</c> header that covers them.
+/// and the <c>X-Gecko-Config-Signature</c> header that covers them. <paramref name="DeviceKey"/>: the public
+/// device key the request named (its tickets are bound to it); null: tickets without a key.
 /// </summary>
-public sealed record ColituGeckoSignedConfig(byte[] Body, string Signature)
+public sealed record ColituGeckoSignedConfig(byte[] Body, string Signature, string? DeviceKey = null)
 {
     public override string ToString() => "signed gecko config (redacted)";
 }
@@ -681,7 +707,7 @@ public sealed record ColituGeckoConfigResult(ColituGeckoOffer Offer, ColituGecko
 internal sealed record ColituGeckoEvent(string Kind, long? Anchor = null, bool? Bootstrap = null, string? Reason = null,
     string? Skin = null, string? Rev = null, string? Class = null, long? Bytes = null, string? Bucket = null, string? Entry = null,
     long? LifeMs = null, long? Received = null, long? RttMs = null, long? Goodput = null,
-    long? Issued = null, IReadOnlyDictionary<string, long>? Revs = null, long? Sent = null)
+    long? Issued = null, IReadOnlyDictionary<string, long>? Revs = null, long? Sent = null, string? Memory = null)
 {
     public string Describe() => Kind switch
     {
@@ -693,6 +719,7 @@ internal sealed record ColituGeckoEvent(string Kind, long? Anchor = null, bool? 
         "config" => $"configuration accepted (issued {Issued?.ToString() ?? "?"})",
         "config_refused" => $"configuration refused ({Reason ?? "?"}); the last valid one stays",
         "skin_revs" => $"skin revisions ({Revs?.Count ?? 0} skins)",
+        "memory" => $"network memory ({Memory?.Length ?? 0} chars)",
         _ => Kind
     };
 }
@@ -743,9 +770,25 @@ internal sealed class ColituGecko
     /// </summary>
     public event Action<long?, IReadOnlyDictionary<string, long>?>? FloorChanged;
 
+    /// <summary>How long gecko-client gets to take its settings from standard input.</summary>
+    internal static TimeSpan StdinWait { get; set; } = TimeSpan.FromSeconds(5);
+
     private readonly object _gate = new();
     private Process? _process;
+    private string? _deviceKey;
     private int _generation;
+
+    /// <summary>The public device key the running gecko-client was started with: a new configuration must be bound to the same one.</summary>
+    public string? DeviceKey
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _deviceKey;
+            }
+        }
+    }
 
     public bool Running
     {
@@ -771,10 +814,11 @@ internal sealed class ColituGecko
     /// when its session is up, it exited, or it missed the deadline (it is then stopped). Throws when
     /// the configuration is unusable or the process cannot be created.
     /// </summary>
-    public ColituGeckoRun Start(ColituGeckoLaunch launch, ColituGeckoSignedConfig config, ColituGeckoFloor? floor, Action<string> log)
+    public ColituGeckoRun Start(ColituGeckoLaunch launch, ColituGeckoSignedConfig config, ColituGeckoFloor? floor, Action<string> log,
+        ColituGeckoDeviceKey? deviceKey = null, string? network = null)
     {
         Stop();
-        var secrets = ColituGeckoRules.Secrets(launch, config, floor);
+        var secrets = ColituGeckoRules.Secrets(launch, config, floor, deviceKey, network, ColituGeckoStore.Instance.Memory);
         var info = new ProcessStartInfo(ExecutablePath)
         {
             UseShellExecute = false,
@@ -820,9 +864,14 @@ internal sealed class ColituGecko
                     {
                         NeedConfig?.Invoke(evt.Reason ?? "other");
                     }
-                    else if (evt.Kind is "config" or "skin_revs" && IsCurrent(generation))
+                    // Both also from a gecko-client that is stopping: it writes its revisions and memory last.
+                    else if (evt.Kind is "config" or "skin_revs")
                     {
                         FloorChanged?.Invoke(evt.Issued, evt.Revs);
+                    }
+                    else if (evt.Kind == "memory")
+                    {
+                        ColituGeckoStore.Instance.Memory = evt.Memory;
                     }
                     else if (evt.Kind == "grip")
                     {
@@ -877,8 +926,17 @@ internal sealed class ColituGecko
             }
             try
             {
-                process.StandardInput.Write(secrets);
-                process.StandardInput.Flush();
+                // The line is longer than a pipe's buffer: a gecko-client that never reads must not hold the connect for ever.
+                var write = Task.Run(() =>
+                {
+                    process.StandardInput.Write(secrets);
+                    process.StandardInput.Flush();
+                });
+                if (!write.Wait(StdinWait))
+                {
+                    _ = write.ContinueWith(task => _ = task.Exception, TaskContinuationOptions.OnlyOnFaulted);
+                    throw new TimeoutException("gecko-client does not read its settings");
+                }
             }
             catch
             {
@@ -886,14 +944,16 @@ internal sealed class ColituGecko
                 throw;
             }
             _process = process;
+            _deviceKey = deviceKey?.Public;
         }
         process.BeginErrorReadLine();
         process.BeginOutputReadLine();
         log($"ColituGecko | gecko-client started (pid {process.Id}, SOCKS 127.0.0.1:{launch.SocksPort})");
         var deadline = Deadline;
+        // The deadline itself, not the stopwatch: a timer that fires a moment early would give no verdict, ever.
         _ = Task.Delay(deadline).ContinueWith(_ =>
         {
-            if (ColituGeckoRules.Verdict(listening, session, false, null, watch.Elapsed, deadline) is { Length: > 0 } reason && ready.TrySetResult(reason))
+            if (ColituGeckoRules.Verdict(listening, session, false, null, deadline, deadline) is { Length: > 0 } reason && ready.TrySetResult(reason))
             {
                 StopGeneration(generation);
             }
@@ -907,8 +967,9 @@ internal sealed class ColituGecko
         var line = ColituGeckoRules.ConfigLine(config);
         lock (_gate)
         {
-            if (_process == null)
+            if (_process == null || config.DeviceKey != _deviceKey)
             {
+                // Bound to another key (or to none): its tickets would open nothing in this one.
                 return false;
             }
             try
@@ -937,14 +998,19 @@ internal sealed class ColituGecko
             _generation++;
             process = _process;
             _process = null;
+            _deviceKey = null;
         }
         if (process != null)
         {
             try
             {
-                // Closing standard input asks it to exit.
+                // Closing standard input asks it to close its sessions and exit.
                 process.StandardInput.Close();
-                process.WaitForExit(1000);
+                if (process.WaitForExit((int)ColituGeckoRules.CloseWait.TotalMilliseconds))
+                {
+                    // Its last lines (revisions, network memory) are still on their way: this waits for the end of its output.
+                    process.WaitForExitAsync().Wait(500);
+                }
             }
             catch
             {

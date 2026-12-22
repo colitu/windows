@@ -172,15 +172,25 @@ public sealed class ColituApiClient
     /// offered to this account, 503 offered but unavailable now. 401/403 and other failures throw as
     /// for <c>/config</c>.
     /// </summary>
-    public async Task<ColituGeckoConfigResult> GetGeckoConfigAsync(CancellationToken token = default)
+    /// <param name="deviceKey">This computer's public Gecko key: the panel binds the tickets to it. Null: tickets without a key.</param>
+    public async Task<ColituGeckoConfigResult> GetGeckoConfigAsync(string? deviceKey, CancellationToken token = default)
     {
         try
         {
             using var response = await ColituAuthService.Instance.SendAuthorizedRequestAsync(
-                () => new HttpRequestMessage(HttpMethod.Get, ColituAuthService.Instance.ApiUri(GeckoConfigPath)));
+                () =>
+                {
+                    var request = new HttpRequestMessage(HttpMethod.Get, ColituAuthService.Instance.ApiUri(GeckoConfigPath));
+                    if (deviceKey != null)
+                    {
+                        request.Headers.TryAddWithoutValidation(ColituGeckoRules.DeviceKeyHeader, deviceKey);
+                    }
+                    return request;
+                });
             // The exact bytes: the signature covers them, so nothing is decoded and encoded again.
             var signature = response.Headers.TryGetValues(GeckoSignatureHeader, out var values) ? values.FirstOrDefault() : null;
-            return GeckoResult(await response.Content.ReadAsByteArrayAsync(token), signature);
+            var result = GeckoResult(await response.Content.ReadAsByteArrayAsync(token), signature);
+            return result with { Signed = result.Signed == null ? null : result.Signed with { DeviceKey = deviceKey } };
         }
         catch (ColituApiException ex) when (ex.StatusCode == System.Net.HttpStatusCode.NotFound)
         {

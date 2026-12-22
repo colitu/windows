@@ -414,3 +414,5 @@ obj/
 engine-dosyalari/
 # CSL alpha client sidecar (built in the colitu-csl repo: cmd/csl-client)
 csl-dosyalari/
+# ColituGecko client (built from Colitu's private repository by scripts/build-sidecars.ps1): never commit it
+gecko-dosyalari/

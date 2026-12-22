@@ -59,13 +59,15 @@ public static class ColituBrowserSignIn
         lang.Length == 2 && lang.All(char.IsAsciiLetterLower) ? "&lang=" + lang : "";
 
     /// <summary>Google goes straight to Google; Telegram uses the site's sign-in page. Null for an unknown provider.</summary>
-    public static string? StartUrl(string provider, string challenge, string redirectUri, string state, string lang = "")
+    public static string? StartUrl(string provider, string challenge, string redirectUri, string state, string lang = "", string? invite = null)
     {
+        // The site attaches the invite to an account it opens; an existing account ignores it.
+        var inviteParam = string.IsNullOrEmpty(invite) ? "" : "&invite=" + Uri.EscapeDataString(invite);
         var next = Uri.EscapeDataString(SignInPathAndQuery(challenge, redirectUri, state, lang));
         return provider switch
         {
-            ProviderGoogle => AppBaseUrl + "/api/v1/web/auth/google/start?next=" + next,
-            ProviderTelegram => AppBaseUrl + "/login?next=" + next + LangParam(lang),
+            ProviderGoogle => AppBaseUrl + "/api/v1/web/auth/google/start?next=" + next + inviteParam,
+            ProviderTelegram => AppBaseUrl + "/login?next=" + next + LangParam(lang) + inviteParam,
             _ => null
         };
     }
