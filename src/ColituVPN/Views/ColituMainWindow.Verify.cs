@@ -277,8 +277,7 @@ public partial class ColituMainWindow
         {
             Logging.SaveLog("ColituMainWindow.VerifyOtherAccount", ex);
         }
-        AuthLoginTab.IsChecked = true;
-        ShowAuth();
+        ReturnToSignIn(AuthStep.Choose);
     }
 
     /// <summary>

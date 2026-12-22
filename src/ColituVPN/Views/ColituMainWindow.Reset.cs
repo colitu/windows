@@ -193,8 +193,7 @@ public partial class ColituMainWindow
         {
             EmailBox.Text = ResetEmailBox.Text.Trim();
         }
-        AuthLoginTab.IsChecked = true;
-        ShowAuth();
+        ReturnToSignIn(AuthStep.Password);
     }
 
     private void StartResetCooldown()

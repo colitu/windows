@@ -203,7 +203,9 @@ public class ColituKillSwitchFailClosedTests
     {
         // The paths above are the ones the app runs: the service and the window call the hold.
         var root = AppSource();
-        var service = File.ReadAllText(Path.Combine(root, "Services", "ColituVpnService.cs"));
+        // ColituVpnService is a partial class split over ColituVpnService*.cs: read all of it.
+        var service = string.Concat(Directory.GetFiles(Path.Combine(root, "Services"), "ColituVpnService*.cs")
+            .Order(StringComparer.Ordinal).Select(File.ReadAllText));
         service.Should().Contain("_hold.ConnectFailedAsync(").And.Contain("_hold.ConnectCancelledAsync(")
             .And.Contain("_hold.AutoConnectEndedAsync(").And.Contain("_hold.TakeNetworkRetry(")
             .And.Contain("_hold.Released();").And.NotContain("auto-connect did not connect");

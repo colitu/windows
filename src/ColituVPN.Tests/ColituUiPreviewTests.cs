@@ -17,7 +17,8 @@ namespace v2rayN.Tests;
 /// <summary>
 /// Draws the signed-in window from the real ColituMainWindow.xaml with sample data (no services,
 /// no network) and checks that every page builds. With COLITU_RENDER_DIR set it saves one PNG per
-/// page: Home (connection panel), Locations, Plan (30-day chart), Account (devices), Live support.
+/// page: Home (connection panel), Locations, Plan (30-day chart), Account (devices), Live support,
+/// and one per sign-in step.
 /// All addresses are documentation ranges (RFC 5737), never real servers.
 /// </summary>
 public class ColituUiPreviewTests
@@ -133,10 +134,109 @@ public class ColituUiPreviewTests
                 using var stream = File.Create(Path.Combine(dir, $"windows-{page}-{language}.png"));
                 encoder.Save(stream);
             }
+
+            // Sign-in: every step, switched by the window's own ApplyAuthMode.
+            foreach (var step in new[] { "choose", "password", "code", "code-sent", "waiting", "register" })
+            {
+                var frame = (Border)XamlReader.Parse(frameXaml, new ParserContext { BaseUri = new Uri("pack://application:,,,/ColituVPN;component/Views/ColituMainWindow.xaml") });
+                frame.FlowDirection = Loc.I.FlowDirection;
+                TextElement.SetForeground(frame, new SolidColorBrush(Color.FromRgb(0xF4, 0xF3, 0xFA)));
+                TextElement.SetFontFamily(frame, (FontFamily)Res("ColituFont"));
+                FillSignIn(frame, step);
+                frame.Measure(new Size(W, H));
+                frame.Arrange(new Rect(0, 0, W, H));
+                frame.UpdateLayout();
+                CheckSignIn(frame, step);
+                if (dir == null)
+                {
+                    continue;
+                }
+                var bitmap = new RenderTargetBitmap(W, H, 96, 96, PixelFormats.Pbgra32);
+                bitmap.Render(frame);
+                var encoder = new PngBitmapEncoder();
+                encoder.Frames.Add(BitmapFrame.Create(bitmap));
+                using var stream = File.Create(Path.Combine(dir, $"windows-signin-{step}-{language}.png"));
+                encoder.Save(stream);
+            }
         }
         finally
         {
             Loc.I.SetLanguage("tr");
+        }
+    }
+
+    /// <summary>
+    /// Puts the frame's named elements into a window object that never ran its constructor (no
+    /// services, no network) and lets the real ApplyAuthMode show the step.
+    /// </summary>
+    private static void FillSignIn(Border frame, string step)
+    {
+        Show(frame, "LoadingView", false);
+        Show(frame, "AuthView");
+        const BindingFlags Private = BindingFlags.Instance | BindingFlags.NonPublic;
+        var type = typeof(ColituMainWindow);
+        var window = System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(type);
+        foreach (var field in type.GetFields(Private | BindingFlags.Public).Where(field => typeof(DependencyObject).IsAssignableFrom(field.FieldType)))
+        {
+            if (frame.FindName(field.Name) is { } element && field.FieldType.IsInstanceOfType(element))
+            {
+                field.SetValue(window, element);
+            }
+        }
+        var stepField = type.GetField("_authStep", Private)!;
+        stepField.SetValue(window, Enum.Parse(stepField.FieldType, step switch { "password" => "Password", "code" or "code-sent" => "Code", _ => "Choose" }));
+        type.GetField("_registerMode", Private)!.SetValue(window, step == "register");
+        type.GetField("_browserWaiting", Private)!.SetValue(window, step == "waiting");
+        type.GetField("_signInCodeSent", Private)!.SetValue(window, step == "code-sent");
+        type.GetField("_signInCodeEmail", Private)!.SetValue(window, "ornek@example.com");
+        type.GetMethod("ApplyAuthMode", Private)!.Invoke(window, null);
+
+        var flagOf = type.GetMethod("LanguageFlag", BindingFlags.Static | BindingFlags.NonPublic)!;
+        var flags = Find<Panel>(frame, "AuthFlagList");
+        foreach (var language in Loc.Languages)
+        {
+            var uri = ColituVpnServer.FlagUriFor((string)flagOf.Invoke(null, [language])!);
+            uri.Should().NotBeNull("the sign-in screen shows a flag for {0}", language);
+            flags.Children.Add(new RadioButton
+            {
+                GroupName = "AuthLang",
+                Style = (Style)Res("FlagOption"),
+                IsChecked = language == Loc.I.Language,
+                FlowDirection = FlowDirection.LeftToRight,
+                Content = new SharpVectors.Converters.SvgViewbox
+                {
+                    Source = new Uri(uri!.OriginalString.Replace("application:,,,/flags/", "application:,,,/ColituVPN;component/flags/")),
+                    Width = 30,
+                    Height = 30,
+                    Stretch = Stretch.UniformToFill
+                }
+            });
+        }
+    }
+
+    /// <summary>The step's own controls are laid out, the other steps' are not.</summary>
+    private static void CheckSignIn(Border frame, string step)
+    {
+        string[] shown = step switch
+        {
+            "password" => ["AuthBackButton", "EmailBox", "PasswordBox", "ForgotButton", "AuthSubmitButton", "CodeInsteadButton"],
+            "code" => ["AuthBackButton", "EmailBox", "CodeHintText", "AuthSubmitButton"],
+            "code-sent" => ["AuthBackButton", "SignInCodeBox", "AuthSubmitButton", "CodeResendButton", "CodeChangeEmailButton"],
+            "waiting" => ["BrowserSignInCancelButton"],
+            "register" => ["AuthTitle", "GoogleSignInButton", "TelegramSignInButton", "EmailBox", "PasswordBox", "PasswordRepeatBox", "TermsCheck", "AuthSubmitButton"],
+            _ => ["GoogleSignInButton", "TelegramSignInButton", "CodeMethodButton", "PasswordMethodButton", "AuthSwitchButton"],
+        };
+        foreach (var name in new[] { "AuthBackButton", "EmailBox", "PasswordBox", "SignInCodeBox", "GoogleSignInButton", "CodeMethodButton", "PasswordMethodButton", "AuthSubmitButton", "BrowserSignInCancelButton" }.Union(shown))
+        {
+            var width = Find<FrameworkElement>(frame, name).ActualWidth;
+            if (shown.Contains(name))
+            {
+                width.Should().BeGreaterThan(0, "{0} is on the {1} step", name, step);
+            }
+            else
+            {
+                width.Should().Be(0, "{0} is not on the {1} step", name, step);
+            }
         }
     }
 

@@ -7,9 +7,17 @@ namespace v2rayN.Views;
 public partial class ColituMainWindow
 {
     private const int MinPasswordLength = 10;
+
+    /// <summary>Sign-in steps, as on colitu.com/login: pick a method first, then its form.</summary>
+    private enum AuthStep { Choose, Password, Code }
+
+    private AuthStep _authStep = AuthStep.Choose;
     private bool _registerMode;
     private bool _passwordVisible;
     private bool _authBusy;
+    private bool _browserWaiting;
+    private bool _signInCodeSent;
+    private string _signInCodeEmail = "";
 
     private void ShowAuth()
     {
@@ -21,38 +29,116 @@ public partial class ColituMainWindow
         PasswordBox.Clear();
         PasswordPlainBox.Clear();
         PasswordRepeatBox.Clear();
+        SignInCodeBox.Clear();
         HideAuthError();
         ApplyAuthMode();
-        Dispatcher.BeginInvoke(() => (string.IsNullOrWhiteSpace(EmailBox.Text) ? (Control)EmailBox : PasswordBox).Focus(), DispatcherPriority.Input);
+        FocusAuthField();
     }
 
-    private void AuthTab_Checked(object sender, RoutedEventArgs e)
+    /// <summary>Back to sign-in from another screen (MFA, reset, verification, sign-out); a sent code is not reused.</summary>
+    private void ReturnToSignIn(AuthStep? step = null)
     {
-        if (AuthRegisterTab == null)
+        _registerMode = false;
+        if (step != null)
+        {
+            _authStep = step.Value;
+        }
+        _signInCodeSent = false;
+        ShowAuth();
+    }
+
+    private void SetAuthStep(AuthStep step, bool register = false)
+    {
+        if (_authBusy)
         {
             return;
         }
-        _registerMode = AuthRegisterTab.IsChecked == true;
+        _authStep = step;
+        _registerMode = register;
+        HideAuthError();
+        ApplyAuthMode();
         if (IsLoaded)
         {
-            HideAuthError();
-            ApplyAuthMode();
-            FadeIn(AuthCard, 8);
+            FadeIn(AuthBody, 8);
+        }
+        FocusAuthField();
+    }
+
+    private void FocusAuthField()
+    {
+        Control? target = _registerMode
+            ? EmailBox
+            : _authStep switch
+            {
+                AuthStep.Password => string.IsNullOrWhiteSpace(EmailBox.Text) ? EmailBox : _passwordVisible ? PasswordPlainBox : PasswordBox,
+                AuthStep.Code => _signInCodeSent ? SignInCodeBox : EmailBox,
+                _ => null
+            };
+        if (target != null)
+        {
+            Dispatcher.BeginInvoke(() => target.Focus(), DispatcherPriority.Input);
         }
     }
+
+    private void CodeMethod_Click(object sender, RoutedEventArgs e)
+    {
+        _signInCodeSent = false;
+        SignInCodeBox.Clear();
+        SetAuthStep(AuthStep.Code);
+    }
+
+    private void PasswordMethod_Click(object sender, RoutedEventArgs e) => SetAuthStep(AuthStep.Password);
+
+    private void AuthBack_Click(object sender, RoutedEventArgs e) => SetAuthStep(AuthStep.Choose);
+
+    /// <summary>"New to Colitu? Create a free account" / "Already have an account? Sign in".</summary>
+    private void AuthSwitch_Click(object sender, RoutedEventArgs e) => SetAuthStep(AuthStep.Choose, register: !_registerMode);
+
+    private void CodeChangeEmail_Click(object sender, RoutedEventArgs e) => CodeMethod_Click(sender, e);
+
+    private async void CodeResend_Click(object sender, RoutedEventArgs e) => await SendSignInCodeAsync();
+
+    private static Visibility AuthVisible(bool visible) => visible ? Visibility.Visible : Visibility.Collapsed;
 
     private void ApplyAuthMode()
     {
-        if (AuthTitle == null)
+        if (AuthBody == null)
         {
             return;
         }
-        AuthTitle.Text = Loc.I[_registerMode ? "auth.registerTitle" : "auth.loginTitle"];
-        AuthSubtitle.Text = Loc.I[_registerMode ? "auth.registerSub" : "auth.loginSub"];
-        AuthSubmitText.Text = Loc.I[_registerMode ? "auth.submitRegister" : "auth.submitLogin"];
-        RegisterFields.Visibility = _registerMode ? Visibility.Visible : Visibility.Collapsed;
-        RegisterEmailHint.Visibility = _registerMode ? Visibility.Visible : Visibility.Collapsed;
-        ForgotButton.Visibility = _registerMode ? Visibility.Collapsed : Visibility.Visible;
+        var register = _registerMode;
+        var choose = !register && _authStep == AuthStep.Choose;
+        var password = !register && _authStep == AuthStep.Password;
+        var code = !register && _authStep == AuthStep.Code;
+        var form = register && !_browserWaiting;
+
+        AuthTitle.Visibility = AuthVisible(register);
+        AuthBody.Margin = new Thickness(0, register ? 22 : 40, 0, 0);
+        BrowserSignInPanel.Visibility = AuthVisible(register || choose);
+        BrowserSignInButtons.Visibility = AuthVisible(!_browserWaiting);
+        BrowserSignInWaiting.Visibility = AuthVisible(_browserWaiting);
+        AuthMethodButtons.Visibility = AuthVisible(choose && !_browserWaiting);
+        AuthOrDivider.Visibility = AuthVisible(form);
+        AuthBackButton.Visibility = AuthVisible(password || code);
+        AuthBackText.Text = (Loc.I.IsRightToLeft ? "→ " : "← ") + Loc.I["auth.method.back"];
+
+        AuthEmailFields.Visibility = AuthVisible(form || password || (code && !_signInCodeSent));
+        RegisterEmailHint.Visibility = AuthVisible(register);
+        CodeHintText.Visibility = AuthVisible(code);
+        AuthPasswordFields.Visibility = AuthVisible(form || password);
+        ForgotButton.Visibility = AuthVisible(password);
+        RegisterFields.Visibility = AuthVisible(form);
+        CodeEntryFields.Visibility = AuthVisible(code && _signInCodeSent);
+        CodeSentText.Text = Loc.I.Format("reset.sent", ("email", _signInCodeEmail));
+
+        AuthSubmitButton.Visibility = AuthVisible(form || password || code);
+        AuthSubmitText.Text = Loc.I[register ? "auth.submitRegister" : code && !_signInCodeSent ? "auth.code.send" : "auth.submitLogin"];
+        CodeLinks.Visibility = AuthVisible(code && _signInCodeSent);
+        PasswordExtras.Visibility = AuthVisible(password);
+
+        AuthSwitchPanel.Visibility = AuthVisible(register || choose);
+        AuthSwitchText.Text = Loc.I[register ? "auth.have" : "auth.new"];
+        AuthSwitchLinkText.Text = Loc.I[register ? "auth.submitLogin" : "auth.newLink"];
     }
 
     private void ShowPassword_Click(object sender, RoutedEventArgs e)
@@ -94,6 +180,15 @@ public partial class ColituMainWindow
     private async Task SubmitAuthAsync()
     {
         if (_authBusy)
+        {
+            return;
+        }
+        if (!_registerMode && _authStep == AuthStep.Code)
+        {
+            await (_signInCodeSent ? SignInWithCodeAsync() : SendSignInCodeAsync());
+            return;
+        }
+        if (!_registerMode && _authStep != AuthStep.Password)
         {
             return;
         }
@@ -157,6 +252,102 @@ public partial class ColituMainWindow
         }
     }
 
+    /// <summary>Password-free sign-in, step 1: e-mails a 6-digit code (also "send the code again").</summary>
+    private async Task SendSignInCodeAsync()
+    {
+        if (_authBusy)
+        {
+            return;
+        }
+        var resend = _signInCodeSent;
+        var email = resend ? _signInCodeEmail : EmailBox.Text.Trim();
+        if (!IsEmail(email))
+        {
+            ShowAuthError(Loc.I["auth.err.email"]);
+            return;
+        }
+
+        SetAuthBusy(true);
+        HideAuthError();
+        try
+        {
+            await _auth.RequestSignInCodeAsync(email);
+            _signInCodeEmail = email;
+            _signInCodeSent = true;
+            SignInCodeBox.Clear();
+            ApplyAuthMode();
+            if (resend)
+            {
+                ShowToast(Loc.I.Format("reset.sent", ("email", email)));
+            }
+            else
+            {
+                FadeIn(AuthBody, 8);
+            }
+            FocusAuthField();
+        }
+        catch (Exception ex)
+        {
+            ShowAuthError(ex is ColituApiException api ? api.Message : Loc.I["err.network"]);
+        }
+        finally
+        {
+            SetAuthBusy(false);
+        }
+    }
+
+    /// <summary>Password-free sign-in, step 2: the code answers like a password sign-in (tokens, MFA, paused device).</summary>
+    private async Task SignInWithCodeAsync()
+    {
+        var code = SignInCodeBox.Text.Trim();
+        if (code.Length != 6 || !code.All(char.IsAsciiDigit))
+        {
+            ShowAuthError(Loc.I["auth.code.err"]);
+            return;
+        }
+
+        SetAuthBusy(true);
+        HideAuthError();
+        try
+        {
+            var result = await _auth.SignInWithCodeAsync(_signInCodeEmail, code, ColituReferral.NormalizeInvite(InviteBox.Text));
+            SignInCodeBox.Clear();
+            if (result.RequiresMfa)
+            {
+                ShowMfa(result);
+                return;
+            }
+            if (!result.Success)
+            {
+                ShowAuthError(result.Error ?? Loc.I["err.generic"]);
+                return;
+            }
+
+            // The code is used up; the address stays in the box for a later sign-in.
+            _signInCodeSent = false;
+            EmailBox.Text = _signInCodeEmail;
+            InviteBox.Clear();
+            if (result.RequiresEmailVerification)
+            {
+                ShowVerify(codeJustSent: true);
+                return;
+            }
+            await EnterAppAsync(offline: false);
+            if (result.DevicePaused != null)
+            {
+                await ShowPausedAsync(result.DevicePaused);
+            }
+        }
+        catch (Exception ex)
+        {
+            ShowAuthError(ex is ColituApiException api ? api.Message : Loc.I["err.network"]);
+        }
+        finally
+        {
+            SetAuthBusy(false);
+        }
+    }
+
     private string? ValidateAuth(string email, string password)
     {
         if (!IsEmail(email))
@@ -207,9 +398,80 @@ public partial class ColituMainWindow
         _authBusy = busy;
         AuthSubmitButton.IsEnabled = !busy;
         AuthSpinner.Visibility = busy ? Visibility.Visible : Visibility.Collapsed;
-        EmailBox.IsEnabled = PasswordBox.IsEnabled = PasswordPlainBox.IsEnabled = PasswordRepeatBox.IsEnabled = InviteBox.IsEnabled = !busy;
-        AuthLoginTab.IsEnabled = AuthRegisterTab.IsEnabled = !busy;
+        EmailBox.IsEnabled = PasswordBox.IsEnabled = PasswordPlainBox.IsEnabled = PasswordRepeatBox.IsEnabled = InviteBox.IsEnabled = SignInCodeBox.IsEnabled = !busy;
         ForgotButton.IsEnabled = !busy;
+        GoogleSignInButton.IsEnabled = TelegramSignInButton.IsEnabled = !busy;
+        CodeMethodButton.IsEnabled = PasswordMethodButton.IsEnabled = CodeInsteadButton.IsEnabled = !busy;
+        AuthBackButton.IsEnabled = AuthSwitchButton.IsEnabled = CodeChangeEmailButton.IsEnabled = CodeResendButton.IsEnabled = !busy;
+    }
+
+    private CancellationTokenSource? _browserSignInCts;
+
+    private async void GoogleSignIn_Click(object sender, RoutedEventArgs e) => await BrowserSignInAsync(ColituBrowserSignIn.ProviderGoogle);
+
+    private async void TelegramSignIn_Click(object sender, RoutedEventArgs e) => await BrowserSignInAsync(ColituBrowserSignIn.ProviderTelegram);
+
+    private void BrowserSignInCancel_Click(object sender, RoutedEventArgs e) => _browserSignInCts?.Cancel();
+
+    private void SetBrowserSignInWaiting(bool waiting)
+    {
+        // "Continue in your browser…" + "Cancel" in place of the methods (and of the sign-up form).
+        _browserWaiting = waiting;
+        ApplyAuthMode();
+    }
+
+    private async Task BrowserSignInAsync(string provider)
+    {
+        if (_authBusy)
+        {
+            return;
+        }
+        SetAuthBusy(true);
+        HideAuthError();
+        using var cts = new CancellationTokenSource();
+        _browserSignInCts = cts;
+        SetBrowserSignInWaiting(true);
+        try
+        {
+            var result = await _auth.BrowserSignInAsync(provider, cts.Token);
+            if (result.RequiresMfa)
+            {
+                ShowMfa(result);
+                BringToFront();
+                return;
+            }
+            if (!result.Success)
+            {
+                ShowAuthError(result.Error ?? Loc.I["err.generic"]);
+                return;
+            }
+            if (result.RequiresEmailVerification)
+            {
+                ShowVerify(codeJustSent: true);
+                BringToFront();
+                return;
+            }
+            BringToFront();
+            await EnterAppAsync(offline: false);
+            if (result.DevicePaused != null)
+            {
+                await ShowPausedAsync(result.DevicePaused);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // "Vazgeç": back to the form, nothing to report.
+        }
+        catch (Exception ex)
+        {
+            ShowAuthError(ex is ColituApiException api ? api.Message : Loc.I["err.network"]);
+        }
+        finally
+        {
+            _browserSignInCts = null;
+            SetBrowserSignInWaiting(false);
+            SetAuthBusy(false);
+        }
     }
 
     private void ShowAuthError(string message)
@@ -255,8 +517,7 @@ public partial class ColituMainWindow
         finally
         {
             _signingOut = false;
-            AuthLoginTab.IsChecked = true;
-            ShowAuth();
+            ReturnToSignIn(AuthStep.Choose);
         }
     }
 }

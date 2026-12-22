@@ -23,7 +23,7 @@ public partial class ColituMainWindow
     private void ShowMfa(ColituAuthResult challenge)
     {
         _mfaToken = challenge.MfaToken;
-        _mfaEmail = challenge.Message ?? EmailBox.Text.Trim();
+        _mfaEmail = string.IsNullOrWhiteSpace(challenge.Message) ? EmailBox.Text.Trim() : challenge.Message;
         _mfaExpiresAt = DateTime.UtcNow.AddSeconds(Math.Max(30, challenge.MfaExpiresIn));
         _mfaRecovery = false;
         _mfaByEmail = challenge.MfaByEmail;
@@ -74,8 +74,7 @@ public partial class ColituMainWindow
     {
         _mfaToken = null;
         MfaCodeBox.Clear();
-        AuthLoginTab.IsChecked = true;
-        ShowAuth();
+        ReturnToSignIn();
     }
 
     /// <summary>Pasted codes keep their digits ("123 456", "123-456"); recovery codes are kept as typed.</summary>
@@ -197,8 +196,7 @@ public partial class ColituMainWindow
     {
         _mfaToken = null;
         MfaCodeBox.Clear();
-        AuthLoginTab.IsChecked = true;
-        ShowAuth();
+        ReturnToSignIn();
         ShowAuthError(Loc.I["mfa.err.expired"]);
     }
 

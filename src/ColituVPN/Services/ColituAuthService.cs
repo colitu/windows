@@ -244,6 +244,62 @@ public sealed class ColituAuthService
     }
 
     /// <summary>
+    /// Password-free sign-in, step 1: e-mails a 6-digit code (204 whether or not the address has an
+    /// account). Sent like the password sign-in (same API base, relays and headers).
+    /// </summary>
+    public async Task RequestSignInCodeAsync(string email)
+    {
+        using var response = await SendClientJsonAsync(HttpMethod.Post, ColituEmailCode.StartPath,
+            ColituEmailCode.StartBody(email, Loc.I.Language), mfaCapable: true);
+        await EnsureSuccessAsync(response);
+    }
+
+    /// <summary>
+    /// Password-free sign-in, step 2: the e-mailed code. Answers exactly like <see cref="LoginAsync"/>
+    /// (tokens, MFA challenge, paused device); an address without an account gets one.
+    /// </summary>
+    public async Task<ColituAuthResult> SignInWithCodeAsync(string email, string code, string? invite = null)
+    {
+        return await AuthenticateAsync(ColituEmailCode.VerifyPath,
+            ColituEmailCode.VerifyBody(email, code, Loc.I.Language, invite), email.Trim(), sendCode: true, mfaCapable: true);
+    }
+
+    /// <summary>
+    /// Google / Telegram sign-in through the system browser: PKCE + loopback redirect, then the
+    /// code is exchanged like a password login (tokens, MFA challenge, device registration).
+    /// Throws <see cref="OperationCanceledException"/> when cancelled.
+    /// </summary>
+    public async Task<ColituAuthResult> BrowserSignInAsync(string provider, CancellationToken ct)
+    {
+        var verifier = ColituBrowserSignIn.NewVerifier();
+        var state = ColituBrowserSignIn.NewState();
+        var page = "<!doctype html><html><head><meta charset=\"utf-8\"><title>Colitu</title></head>"
+            + "<body style=\"font-family:sans-serif;text-align:center;margin-top:20vh\"><p>"
+            + WebUtility.HtmlEncode(Loc.I["signin.done"]) + "</p></body></html>";
+        string code;
+        string redirect;
+        using (var listener = new ColituLoopbackListener(state, page))
+        {
+            redirect = listener.RedirectUri;
+            var url = ColituBrowserSignIn.StartUrl(provider, ColituBrowserSignIn.Challenge(verifier), redirect, state, Loc.I.Language);
+            if (url == null || !ColituShell.OpenUrl(url, allowMail: false))
+            {
+                return ColituAuthResult.Fail(Loc.I["err.generic"]);
+            }
+            var got = await listener.WaitForCodeAsync(ColituBrowserSignIn.Lifetime, ct);
+            if (got == null)
+            {
+                return ColituAuthResult.Fail(Loc.I["signin.err.failed"]);
+            }
+            code = got;
+        }
+        // One exchange attempt: the code is single use and a wrong verifier burns it.
+        return await AuthenticateAsync("/auth/app-signin/exchange",
+            new { code, code_verifier = verifier, redirect_uri = redirect, locale = Loc.I.Language },
+            "", sendCode: true, mfaCapable: true);
+    }
+
+    /// <summary>
     /// Second step of a sign-in with two-factor authentication: the 6-digit code from the
     /// authenticator app, or a recovery code. Success answers like a password sign-in.
     /// </summary>
@@ -1372,7 +1428,9 @@ public sealed class ColituAuthService
             "VERIFICATION_CODE_INVALID" => loc["verify.err.invalid"],
             "VERIFICATION_CODE_EXPIRED" => loc["verify.err.expired"],
             "VERIFICATION_RATE_LIMITED" => loc["verify.err.wait"],
+            "APP_SIGNIN_INVALID" => loc["signin.err.failed"],
             "AUTH_INVALID_PASSWORD" => loc["auth.err.password"],
+            "INVALID_EMAIL" => loc["auth.err.email"],
             "EMAIL_DELIVERY_UNAVAILABLE" => loc["verify.err.mail"],
             "SUPPORT_FILE_TOO_LARGE" or "SUPPORT_FILE_TYPE" => loc["support.err.file"],
             "SUPPORT_UNAVAILABLE" => loc["support.err.unavailable"],

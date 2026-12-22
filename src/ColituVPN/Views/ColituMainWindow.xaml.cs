@@ -652,31 +652,52 @@ public partial class ColituMainWindow
         Dispatcher.BeginInvoke(FitNav, DispatcherPriority.Loaded);
     }
 
+    private static string LanguageName(string language) =>
+        language switch { "ru" => "Русский", "tr" => "Türkçe", "zh" => "中文", "fa" => "فارسی", _ => "English" };
+
+    /// <summary>The country flag of each app language on the sign-in screen.</summary>
+    private static string LanguageFlag(string language) =>
+        language switch { "en" => "gb", "zh" => "cn", "fa" => "ir", _ => language };
+
     private void BuildLanguageSelectors()
     {
-        foreach (var (host, group) in new[] { ((Panel)AuthLanguageList, "AuthLang"), (SettingsLanguageList, "SettingsLang") })
+        // Sign-in: round flags (as on the phones and colitu.com/login).
+        AuthFlagList.Children.Clear();
+        foreach (var language in Loc.Languages)
         {
-            host.Children.Clear();
-            foreach (var language in Loc.Languages)
+            var option = new RadioButton
             {
-                var option = new RadioButton
-                {
-                    Content = language switch { "ru" => "Русский", "tr" => "Türkçe", "zh" => "中文", "fa" => "فارسی", _ => "English" },
-                    GroupName = group,
-                    Tag = language,
-                    Style = (Style)FindResource("SegmentOption"),
-                    IsChecked = language == Loc.I.Language,
-                    MinHeight = group == "AuthLang" ? 30 : 40,
-                    FontSize = group == "AuthLang" ? 12.5 : 13.5
-                };
-                if (group == "AuthLang")
-                {
-                    option.Padding = new Thickness(4, 0, 4, 0);
-                    System.Windows.Shell.WindowChrome.SetIsHitTestVisibleInChrome(option, true);
-                }
-                option.Checked += LanguageOption_Checked;
-                host.Children.Add(option);
+                GroupName = "AuthLang",
+                Tag = language,
+                Style = (Style)FindResource("FlagOption"),
+                IsChecked = language == Loc.I.Language,
+                ToolTip = LanguageName(language),
+                FlowDirection = FlowDirection.LeftToRight
+            };
+            System.Windows.Automation.AutomationProperties.SetName(option, LanguageName(language));
+            if (ColituVpnServer.FlagUriFor(LanguageFlag(language)) is { } flag)
+            {
+                option.Content = new SharpVectors.Converters.SvgViewbox { Source = flag, Width = 30, Height = 30, Stretch = Stretch.UniformToFill };
             }
+            option.Checked += LanguageOption_Checked;
+            AuthFlagList.Children.Add(option);
+        }
+
+        SettingsLanguageList.Children.Clear();
+        foreach (var language in Loc.Languages)
+        {
+            var option = new RadioButton
+            {
+                Content = LanguageName(language),
+                GroupName = "SettingsLang",
+                Tag = language,
+                Style = (Style)FindResource("SegmentOption"),
+                IsChecked = language == Loc.I.Language,
+                MinHeight = 40,
+                FontSize = 13.5
+            };
+            option.Checked += LanguageOption_Checked;
+            SettingsLanguageList.Children.Add(option);
         }
     }
 
